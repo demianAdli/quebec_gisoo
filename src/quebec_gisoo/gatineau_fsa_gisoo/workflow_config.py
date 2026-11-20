@@ -38,21 +38,11 @@ input_paths = {
     input_data_dir,
     'auto_buildings',
     'auto_height_gatineau.gpkg'),
-  'gatineau_nrcan_preserved':
-  os.path.join(
-    input_data_dir,
-    'auto_buildings_preserved',
-    'auto_height_gatineau_preserved.gpkg'),
   'gatineau_mahm_usage_2026_gpkg':
   os.path.join(
     input_data_dir,
     'mamh_usage_predo_2026',
     'mahm_gatineau_2026.gpkg'),
-  'gatineau_usage_dup':
-  os.path.join(
-    input_data_dir,
-    'mamh_usage_predo_2026_dup',
-    'mahm_gatineau_2026_dup.gpkg'),
   'fsa':
   os.path.join(
     input_data_dir,
@@ -90,7 +80,6 @@ def get_fsa_output_paths_dir(fsa):
 output_paths = {
   'fsa_boundary': '',
   'nrcan_preserved': '',
-  'usage_dup': '',
   'nrcan': '',
   'usage': '',
   'roll': '',
@@ -109,6 +98,10 @@ output_paths = {
   'roll_clean': '',
   'usage_roll': '',
   'usage_roll_all': '',
+  'usage_roll_all_unresolved': '',
+  'usage_roll_unresolved_areas': '',
+  'usage_roll_all_unresolved_grouped': '',
+  'usage_roll_all_resolved': '',
   'usage_dup_clean': '',
   'inter_nrcan': '',
   'inter_summary': '',
@@ -120,10 +113,24 @@ output_paths = {
   'nrcan_restored_with_usage_id': '',
   'nrcan_intersected': '',
   'nrcan_intersected_points': '',
+  'nrcan_points_resolved': '',
+  'nrcan_points_unresolved': '',
   'nrcan_in_usage_roll_points': '',
+  'nrcan_unresolved': '',
+  'nrcan_unresolved_grouped': '',
+  'nrcan_unresolved_preferred': '',
+  'nrcan_unresolved_oversized': '',
+  'nrcan_unresolved_oversized_projected': '',
+  'nrcan_unresolved_subdivided_singleparts': '',
+  'nrcan_unresolved_subdivided': '',
+  'nrcan_unresolved_original_candidates': '',
+  'nrcan_unresolved_candidates': '',
+  'usage_roll_nrcan_unresolved_resolved': '',
+  'usage_roll_nrcan_unresolved_resolved_cleaned': '',
   'nrcan_usage_roll_with_missing': '',
   'usage_roll_all_only': '',
   'nrcan_usage_roll': '',
+  'nrcan_usage_roll_merged': '',
   'gatineau_{fsa}_gisoo': '',
   'gatineau_{fsa}_gisoo_standardized': '',
 }
@@ -134,6 +141,11 @@ default_retained_output_keys = frozenset({
   'nrcan_fixed',
   'roll',
   'usage_fixed',
+  'usage_roll_all_unresolved',
+  'usage_roll_unresolved_areas',
+  'nrcan_unresolved',
+  'nrcan_usage_roll',
+  'usage_roll_nrcan_unresolved_resolved',
   'gatineau_{fsa}_gisoo',
   'gatineau_{fsa}_gisoo_standardized',
 })

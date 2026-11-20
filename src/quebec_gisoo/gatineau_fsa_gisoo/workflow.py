@@ -107,27 +107,17 @@ def run_workflow(fsa):
         paths.qgis_path,
         paths.input_paths['gatineau_nrcan_heights'],
         'nrcan_Gatineau')
-      nrcan_preserved_Gatineau = ScrubLayer(
-        paths.qgis_path,
-        paths.input_paths['gatineau_nrcan_preserved'],
-        'nrcan_preserved_Gatineau')
       usage_Gatineau = ScrubLayer(
         paths.qgis_path,
         paths.input_paths['gatineau_mahm_usage_2026_gpkg'],
         'usage_Gatineau')
-      usage_dup_Gatineau = ScrubLayer(
-        paths.qgis_path,
-        paths.input_paths['gatineau_usage_dup'],
-        'usage_dup_Gatineau')
       fsa_layer = ScrubLayer(
         paths.qgis_path,
         paths.input_paths['fsa'],
         'fsa_boundaries')
       _log_layer_summary(roll_Gatineau)
       _log_layer_summary(nrcan_Gatineau)
-      _log_layer_summary(nrcan_preserved_Gatineau)
       _log_layer_summary(usage_Gatineau)
-      _log_layer_summary(usage_dup_Gatineau)
       _log_layer_summary(fsa_layer)
 
     with _workflow_step('extract FSA boundary', normalized_fsa):
@@ -155,9 +145,7 @@ def run_workflow(fsa):
         normalized_fsa,
         layer_name=f'nrcan_clipped_{normalized_fsa}')
 
-      nrcan_preserved_Gatineau.clip_layer(
-        fsa_boundary.layer_path,
-        output_paths['nrcan_preserved'])
+      nrcan.duplicate_layer(output_paths['nrcan_preserved'])
       nrcan_preserved = _load_output_layer(
         output_paths,
         'nrcan_preserved',
@@ -181,13 +169,11 @@ def run_workflow(fsa):
         normalized_fsa,
         layer_name=f'usage_clipped_{normalized_fsa}')
 
-      usage_dup_Gatineau.clip_layer(
-        fsa_boundary.layer_path,
-        output_paths['usage_dup'])
-      usage_dup = _load_output_layer(
-        output_paths,
-        'usage_dup',
-        normalized_fsa)
+    with _workflow_step('remove excluded roll codes', normalized_fsa):
+      for roll_code in ('9100', '4561', '6242', '4829', '1701'):
+        roll.conditional_delete_record('uerl0105a', '=', roll_code)
+      roll.data_count = roll.layer.featureCount()
+      _log_layer_summary(roll)
 
     with _workflow_step('fix nrcan geometries', normalized_fsa):
       nrcan.fix_geometries(output_paths['nrcan_fixed'])
@@ -199,15 +185,12 @@ def run_workflow(fsa):
     with _workflow_step('assign nrcan area field', normalized_fsa):
       processor.add_area_field(nrcan_fixed, 'nrcan_area')
 
-    with _workflow_step('fix nrcan preserved geometries', normalized_fsa):
-      nrcan_preserved.fix_geometries(output_paths['nrcan_preserved_fixed'])
+    with _workflow_step('duplicate fixed nrcan for preservation', normalized_fsa):
+      nrcan_fixed.duplicate_layer(output_paths['nrcan_preserved_fixed'])
       nrcan_preserved_fixed = _load_output_layer(
         output_paths,
         'nrcan_preserved_fixed',
         normalized_fsa)
-
-    with _workflow_step('assign nrcan preserved area field', normalized_fsa):
-      processor.add_area_field(nrcan_preserved_fixed, 'nrcan_area')
 
     with _workflow_step('fix usage geometries', normalized_fsa):
       usage.fix_geometries(output_paths['usage_fixed'])
@@ -216,8 +199,14 @@ def run_workflow(fsa):
         'usage_fixed',
         normalized_fsa)
 
-    with _workflow_step('fix usage duplicate geometries', normalized_fsa):
-      usage_dup.fix_geometries(output_paths['usage_dup_fixed'])
+    with _workflow_step('remove excluded usage codes', normalized_fsa):
+      for usage_code in ('9100', '4561', '6242', '4829', '1701'):
+        usage_fixed.conditional_delete_record('g_utilisat', '=', usage_code)
+      usage_fixed.data_count = usage_fixed.layer.featureCount()
+      _log_layer_summary(usage_fixed)
+
+    with _workflow_step('duplicate filtered usage', normalized_fsa):
+      usage_fixed.duplicate_layer(output_paths['usage_dup_fixed'])
       usage_dup_fixed = _load_output_layer(
         output_paths,
         'usage_dup_fixed',
@@ -241,7 +230,7 @@ def run_workflow(fsa):
 
     with _workflow_step('difference usage with usage margin san',
                         normalized_fsa):
-      usage.difference_layer(
+      usage_fixed.difference_layer(
         overlay_layer=usage_margin_san,
         output_path=output_paths['usage_clean'])
       usage_clean = _load_output_layer(
@@ -287,7 +276,7 @@ def run_workflow(fsa):
                         normalized_fsa):
       processor.extract_by_membership(
         source_layer=roll,
-        lookup_layer=usage,
+        lookup_layer=usage_fixed,
         source_field='id_provinc',
         lookup_field='g_id_provi',
         output_path=output_paths['roll_only'],
@@ -300,7 +289,7 @@ def run_workflow(fsa):
 
     with _workflow_step('spatial join usage with roll-only',
                         normalized_fsa):
-      usage.spatial_join_with_predicate(
+      usage_fixed.spatial_join_with_predicate(
         joining_layer_path=roll_only.layer_path,
         joined_layer_path=output_paths['usage_roll_only_all'],
         predicate='contains',
@@ -659,10 +648,65 @@ def run_workflow(fsa):
         normalized_fsa,
         layer_name='nrcan_intersected_points')
 
-    with _workflow_step('spatial join nrcan intersected points with usage roll',
+    with _workflow_step('count identical usage roll geometries', normalized_fsa):
+      usage_roll_all.assign_field_expression(
+        target_field='identical_count',
+        expression=(
+          'array_length(\n'
+          '    overlay_equals(\n'
+          f"        '{usage_roll_all.layer_name}',\n"
+          '        "usage_roll_id"\n'
+          '    )\n'
+          ') + 1'),
+        field_type=2)
+
+    # Treat null function values as resolved so the two extracts are exhaustive.
+    unresolved_usage_roll_expression = (
+      'coalesce("identical_count" > 1 '
+      'AND "r_uerl0105a" = \'1211\', FALSE)')
+
+    with _workflow_step('extract unresolved usage roll records', normalized_fsa):
+      usage_roll_all.extract_by_expression(
+        expression=unresolved_usage_roll_expression,
+        output_path=output_paths['usage_roll_all_unresolved'])
+      usage_roll_all_unresolved = _load_output_layer(
+        output_paths,
+        'usage_roll_all_unresolved',
+        normalized_fsa)
+
+    with _workflow_step('extract resolved usage roll records', normalized_fsa):
+      usage_roll_all.extract_by_expression(
+        expression=f'NOT ({unresolved_usage_roll_expression})',
+        output_path=output_paths['usage_roll_all_resolved'])
+      usage_roll_all_resolved = _load_output_layer(
+        output_paths,
+        'usage_roll_all_resolved',
+        normalized_fsa)
+
+    with _workflow_step('extract resolved nrcan points', normalized_fsa):
+      nrcan_intersected_points.extract_by_expression(
+        expression=(
+          f"NOT overlay_within('{usage_roll_all_unresolved.layer_name}')"),
+        output_path=output_paths['nrcan_points_resolved'])
+      nrcan_points_resolved = _load_output_layer(
+        output_paths,
+        'nrcan_points_resolved',
+        normalized_fsa)
+
+    with _workflow_step('extract unresolved nrcan points', normalized_fsa):
+      nrcan_intersected_points.extract_by_location(
+        comparing_layer=usage_roll_all_unresolved,
+        output_path=output_paths['nrcan_points_unresolved'],
+        predicate='within')
+      nrcan_points_unresolved = _load_output_layer(
+        output_paths,
+        'nrcan_points_unresolved',
+        normalized_fsa)
+
+    with _workflow_step('spatial join resolved nrcan points with usage roll',
                         normalized_fsa):
-      nrcan_intersected_points.spatial_join_with_predicate(
-        joining_layer_path=usage_roll_all.layer_path,
+      nrcan_points_resolved.spatial_join_with_predicate(
+        joining_layer_path=usage_roll_all_resolved.layer_path,
         joined_layer_path=output_paths['nrcan_in_usage_roll_points'],
         predicate='within',
         join_method='one-to-many',
@@ -672,17 +716,29 @@ def run_workflow(fsa):
         'nrcan_in_usage_roll_points',
         normalized_fsa)
 
+    nrcan_geometry_expression = (
+      "geometry(\n"
+      "    get_feature(\n"
+      f"        '{nrcan_intersected_layer_name}',\n"
+      "        'nrcan_in_id',\n"
+      "        attribute(@feature, 'nrcan_in_id')\n"
+      "    )\n"
+      ")")
+
+    with _workflow_step('restore unresolved nrcan footprints', normalized_fsa):
+      nrcan_points_unresolved.geometry_by_expression(
+        expression=nrcan_geometry_expression,
+        output_path=output_paths['nrcan_unresolved'],
+        output_geometry_type='polygon')
+      nrcan_unresolved = _load_output_layer(
+        output_paths,
+        'nrcan_unresolved',
+        normalized_fsa)
+
     with _workflow_step('restore nrcan geometry on usage roll points',
                         normalized_fsa):
       nrcan_in_usage_roll_points.geometry_by_expression(
-        expression=(
-          "geometry(\n"
-          "    get_feature(\n"
-          f"        '{nrcan_intersected_layer_name}',\n"
-          "        'nrcan_in_id',\n"
-          "        attribute(@feature, 'nrcan_in_id')\n"
-          "    )\n"
-          ")"),
+        expression=nrcan_geometry_expression,
         output_path=output_paths['nrcan_usage_roll_with_missing'],
         output_geometry_type='polygon')
       nrcan_usage_roll_with_missing = _load_output_layer(
@@ -694,7 +750,7 @@ def run_workflow(fsa):
     with _workflow_step('extract usage roll missing nrcan geometry',
                         normalized_fsa):
       processor.extract_by_membership(
-        source_layer=usage_roll_all,
+        source_layer=usage_roll_all_resolved,
         lookup_layer=nrcan_usage_roll_with_missing,
         source_field='id_provinc',
         lookup_field='ur_id_provinc',
@@ -719,6 +775,254 @@ def run_workflow(fsa):
         'nrcan_usage_roll',
         normalized_fsa)
 
+    with _workflow_step('extract distinct unresolved usage roll areas',
+                        normalized_fsa):
+      usage_roll_all_unresolved.delete_duplicate_geometries(
+        output_path=output_paths['usage_roll_unresolved_areas'])
+      usage_roll_unresolved_areas = _load_output_layer(
+        output_paths,
+        'usage_roll_unresolved_areas',
+        normalized_fsa)
+
+    with _workflow_step('assign unresolved usage roll area group IDs',
+                        normalized_fsa):
+      if not usage_roll_all_unresolved.find_missing_fields(['group_id']):
+        raise ValueError('Unresolved Usage-Roll already contains a group_id field.')
+      usage_roll_unresolved_areas.assign_field_expression(
+        target_field='group_id',
+        expression='$id',
+        field_type=4)
+
+      usage_roll_all_unresolved.spatial_join_with_predicate(
+        joining_layer_path=usage_roll_unresolved_areas.layer_path,
+        joined_layer_path=output_paths['usage_roll_all_unresolved_grouped'],
+        predicate='equal',
+        join_method='one-to-one-first',
+        join_fields=['group_id'])
+      usage_roll_all_unresolved_grouped = _load_output_layer(
+        output_paths,
+        'usage_roll_all_unresolved_grouped',
+        normalized_fsa)
+
+    with _workflow_step('intersect unresolved nrcan footprints with grouped areas',
+                        normalized_fsa):
+      if not nrcan_unresolved.find_missing_fields(['group_id']):
+        raise ValueError('Unresolved NRCan already contains a group_id field.')
+      nrcan_unresolved.intersection_layer(
+        overlay_layer=usage_roll_unresolved_areas,
+        output_path=output_paths['nrcan_unresolved_grouped'],
+        overlay_fields=['group_id'])
+      nrcan_unresolved_grouped = _load_output_layer(
+        output_paths,
+        'nrcan_unresolved_grouped',
+        normalized_fsa)
+
+    with _workflow_step('extract preferred unresolved nrcan footprints',
+                        normalized_fsa):
+      nrcan_unresolved_grouped.extract_by_expression(
+        expression='"bldgarea" >= 50 AND "bldgarea" <= 100',
+        output_path=output_paths['nrcan_unresolved_preferred'])
+      nrcan_unresolved_preferred = _load_output_layer(
+        output_paths,
+        'nrcan_unresolved_preferred',
+        normalized_fsa)
+
+    with _workflow_step('calculate required unresolved footprint counts',
+                        normalized_fsa):
+      usage_roll_unresolved_areas.assign_field_expression(
+        target_field='required_count',
+        expression=(
+          'max(0, '
+          'coalesce(aggregate('
+          f"'{usage_roll_all_unresolved_grouped.layer.id()}', 'count', \"group_id\", "
+          'filter:="group_id" = attribute(@parent, \'group_id\')), 0) - '
+          'coalesce(aggregate('
+          f"'{nrcan_unresolved_preferred.layer.id()}', 'count', \"group_id\", "
+          'filter:="group_id" = attribute(@parent, \'group_id\')), 0))'
+        ),
+        field_type=4)
+
+    with _workflow_step('prepare oversized unresolved nrcan footprints',
+                        normalized_fsa):
+      nrcan_unresolved_grouped.extract_by_expression(
+        expression='"bldgarea" > 140',
+        output_path=output_paths['nrcan_unresolved_oversized'])
+      nrcan_unresolved_oversized = _load_output_layer(
+        output_paths,
+        'nrcan_unresolved_oversized',
+        normalized_fsa)
+      nrcan_unresolved_oversized.assign_field_expression(
+        target_field='div_int',
+        expression='floor("bldgarea" / 70)',
+        field_type=4)
+
+    with _workflow_step('subdivide oversized unresolved nrcan footprints',
+                        normalized_fsa):
+      nrcan_unresolved_oversized.reproject_layer(
+        target_crs='EPSG:32189',
+        output_path=output_paths['nrcan_unresolved_oversized_projected'],
+        source_fid_field='subdivision_source_fid')
+      nrcan_unresolved_oversized_projected = _load_output_layer(
+        output_paths,
+        'nrcan_unresolved_oversized_projected',
+        normalized_fsa)
+      nrcan_unresolved_oversized_projected.subdivide_polygons_by_count(
+        count_field='div_int',
+        output_path=output_paths['nrcan_unresolved_subdivided'],
+        validate_coverage=True,
+        area_abs_tol_m2=1e-6,
+        inspection_mode=False)
+      nrcan_unresolved_subdivided = _load_output_layer(
+        output_paths,
+        'nrcan_unresolved_subdivided',
+        normalized_fsa)
+
+    with _workflow_step('convert subdivided unresolved footprints to singleparts',
+                        normalized_fsa):
+      nrcan_unresolved_subdivided.multipart_to_singleparts(
+        output_paths['nrcan_unresolved_subdivided_singleparts'])
+      nrcan_unresolved_subdivided_singleparts = _load_output_layer(
+        output_paths,
+        'nrcan_unresolved_subdivided_singleparts',
+        normalized_fsa)
+
+    with _workflow_step('calculate subdivided unresolved footprint areas',
+                        normalized_fsa):
+      processor.add_area_field(
+        nrcan_unresolved_subdivided_singleparts, 'resolving_areas')
+
+    with _workflow_step('sort unresolved usage roll records by area group',
+                        normalized_fsa):
+      sorted_usage_roll_features = processor.sorted_features(
+        source_layer=usage_roll_all_unresolved_grouped,
+        key=lambda feature: (feature['group_id'],
+                            -float(feature['r_uerl0308a'])))
+
+    with _workflow_step('extract original unresolved nrcan candidates',
+                        normalized_fsa):
+      nrcan_unresolved_grouped.extract_by_expression(
+        expression='"bldgarea" <= 140',
+        output_path=output_paths['nrcan_unresolved_original_candidates'])
+      nrcan_unresolved_original_candidates = _load_output_layer(
+        output_paths,
+        'nrcan_unresolved_original_candidates',
+        normalized_fsa)
+
+    with _workflow_step('merge unresolved nrcan candidates and calculate areas',
+                        normalized_fsa):
+      ScrubLayer.merge_layer_paths(
+        layer_paths=[
+          nrcan_unresolved_original_candidates.layer_path,
+          nrcan_unresolved_subdivided_singleparts.layer_path,
+        ],
+        output_path=output_paths['nrcan_unresolved_candidates'],
+        crs='EPSG:32189')
+      nrcan_unresolved_candidates = _load_output_layer(
+        output_paths,
+        'nrcan_unresolved_candidates',
+        normalized_fsa)
+      processor.add_area_field(
+        nrcan_unresolved_candidates, 'resolving_areas', overwrite=True)
+
+    with _workflow_step('sort unresolved nrcan candidates by area group and size',
+                        normalized_fsa):
+      sorted_nrcan_features = processor.sorted_features(
+        source_layer=nrcan_unresolved_candidates,
+        key=lambda feature: (
+          feature['group_id'],
+          0 if 50 <= feature['resolving_areas'] <= 100 else
+          1 if feature['resolving_areas'] > 100 else
+          2 if 40 <= feature['resolving_areas'] < 50 else 3,
+          -float(feature['resolving_areas'])))
+
+    with _workflow_step('pair unresolved usage roll and nrcan features by area group',
+                        normalized_fsa):
+      matched_unresolved_features = processor.pair_features_by_group(
+        source_features=sorted_usage_roll_features,
+        candidate_features=sorted_nrcan_features,
+        source_group_field='group_id',
+        candidate_group_field='group_id')
+
+    with _workflow_step('write paired unresolved usage roll and nrcan features',
+                        normalized_fsa):
+      usage_roll_all_unresolved_grouped.join_paired_features(
+        pairs=matched_unresolved_features,
+        paired_layer=nrcan_unresolved_candidates,
+        output_path=output_paths['usage_roll_nrcan_unresolved_resolved'],
+        prefix='nrcan_',
+        geometry_from='paired',
+        overwrite=True)
+      usage_roll_nrcan_unresolved_resolved = _load_output_layer(
+        output_paths,
+        'usage_roll_nrcan_unresolved_resolved',
+        normalized_fsa)
+
+    with _workflow_step('prepare cleaned unresolved records', normalized_fsa):
+      cleaned_output_key = 'usage_roll_nrcan_unresolved_resolved_cleaned'
+      usage_roll_nrcan_unresolved_resolved.duplicate_layer(
+        output_paths[cleaned_output_key])
+      usage_roll_nrcan_unresolved_resolved_cleaned = _load_output_layer(
+        output_paths,
+        cleaned_output_key,
+        normalized_fsa)
+
+    with _workflow_step('replace unresolved nrcan building areas', normalized_fsa):
+      usage_roll_nrcan_unresolved_resolved_cleaned.assign_field_expression(
+        target_field='nrcan_bldgarea',
+        expression='"nrcan_resolving_areas"')
+
+    with _workflow_step('remove unresolved resolution fields', normalized_fsa):
+      usage_roll_nrcan_unresolved_resolved_cleaned.field_schema_manager.drop_fields(
+        fields_to_drop=[
+          'nrcan_usage_id',
+          'nrcan_layer',
+          'nrcan_path',
+          'nrcan_fid',
+          'required_count',
+          'group_id',
+          'nrcan_group_id',
+          'nrcan_div_int',
+          'nrcan_subdivision_source_fid',
+          'nrcan__subdivision_fid',
+          'nrcan_resolving_areas',
+          '_citygisoo_fid',
+        ],
+        strict=False)
+
+    with _workflow_step('rename cleaned unresolved fields', normalized_fsa):
+      unresolved_schema = (
+        usage_roll_nrcan_unresolved_resolved_cleaned.field_schema_manager)
+      unresolved_field_renames = {}
+      for field_name in unresolved_schema.list_fields():
+        if field_name.startswith('r_') or field_name in (
+                'g_utilisat', 'g_sup_tota', 'g_id_provi'):
+          unresolved_field_renames[field_name] = f'ur_{field_name}'
+        elif field_name.startswith('nrcan_'):
+          unresolved_field_renames[field_name] = field_name[len('nrcan_'):]
+      unresolved_schema.rename_fields(unresolved_field_renames)
+
+    with _workflow_step('remove fields exclusive to cleaned unresolved records',
+                        normalized_fsa):
+      nrcan_usage_roll_fields = set(
+        nrcan_usage_roll.field_schema_manager.list_fields())
+      unresolved_schema.drop_fields([
+        field_name for field_name in unresolved_schema.list_fields()
+        if field_name not in nrcan_usage_roll_fields
+      ])
+
+    with _workflow_step('merge cleaned unresolved records with nrcan usage roll',
+                        normalized_fsa):
+      ScrubLayer.merge_layer_paths(
+        layer_paths=[
+          nrcan_usage_roll.layer_path,
+          usage_roll_nrcan_unresolved_resolved_cleaned.layer_path,
+        ],
+        output_path=output_paths['nrcan_usage_roll_merged'])
+      nrcan_usage_roll = _load_output_layer(
+        output_paths,
+        'nrcan_usage_roll_merged',
+        normalized_fsa)
+
     with _workflow_step('assign nrcan usage roll FSA field',
                         normalized_fsa):
       nrcan_usage_roll.assign_field_expression(
@@ -739,6 +1043,14 @@ def run_workflow(fsa):
                         normalized_fsa):
       processor.add_area_field(nrcan_usage_roll, 'citygisoo_area')
 
+    with _workflow_step('remove nrcan usage roll features below minimum area',
+                        normalized_fsa):
+      minimum_citygisoo_area = 25  # Square metres.
+      nrcan_usage_roll.conditional_delete_record(
+        'citygisoo_area', '<', minimum_citygisoo_area)
+      nrcan_usage_roll.data_count = nrcan_usage_roll.layer.featureCount()
+      _log_layer_summary(nrcan_usage_roll)
+
     with _workflow_step('assign nrcan usage roll processing tool field',
                         normalized_fsa):
       nrcan_usage_roll.assign_field_expression(
@@ -755,7 +1067,7 @@ def run_workflow(fsa):
         field_type=10,
         field_length=32)
 
-    final_output_key = f'Gatineau_{normalized_fsa}_gisoo'
+    final_output_key = f'gatineau_{normalized_fsa}_gisoo'
     with _workflow_step('create finalized GISOO layer', normalized_fsa):
       processor.extract_where(
         source_layer=nrcan_usage_roll,
