@@ -1,8 +1,8 @@
 """
 quebec_gisoo package
-Municipality: Gatineau FSA
+Municipalities: Gatineau, Trois-Rivieres and Saint-Jerome
 output_cleanup module
-Safe cleanup of generated Gatineau FSA workflow outputs.
+Safe cleanup of generated city NRCAN FSA workflow outputs.
 
 Project Designer and Developer: Alireza Adli
 alireza.adli@mail.concordia.ca
@@ -20,9 +20,9 @@ from pathlib import Path
 from sabu_chassis.logging import get_logger
 
 try:
-  from . import workflow_config as paths
+  from . import workflow_config
 except ImportError:
-  import workflow_config as paths
+  import workflow_config
 
 
 logger = get_logger(__name__)
@@ -30,7 +30,7 @@ logger = get_logger(__name__)
 _DELETE_RETRY_DELAYS = (0.1, 0.25, 0.5, 1.0)
 
 
-def _normalize_keep_outputs(keep_outputs):
+def _normalize_keep_outputs(config, keep_outputs):
   if keep_outputs is None:
     return ()
   if isinstance(keep_outputs, (str, bytes)):
@@ -51,10 +51,11 @@ def _normalize_keep_outputs(keep_outputs):
     normalized_output_key = output_key.strip()
     if not normalized_output_key:
       raise ValueError('keep_outputs cannot contain empty output keys.')
-    if normalized_output_key not in paths.output_paths:
-      valid_output_keys = ', '.join(sorted(paths.output_paths))
+    if normalized_output_key not in config.output_paths:
+      valid_output_keys = ', '.join(sorted(config.output_paths))
       raise ValueError(
-        f'Unknown Montreal FSA output key: {normalized_output_key}. '
+        f'Unknown output key for city {config.city_name}: '
+        f'{normalized_output_key}. '
         f'Valid output keys: {valid_output_keys}.')
     if normalized_output_key not in seen:
       normalized_output_keys.append(normalized_output_key)
@@ -66,12 +67,12 @@ def _resolved_output_key(output_key, fsa):
   return output_key.format(fsa=fsa)
 
 
-def _cleanup_candidates(keep_outputs):
-  retained_keys = set(paths.default_retained_output_keys)
+def _cleanup_candidates(config, keep_outputs):
+  retained_keys = set(config.default_retained_output_keys)
   retained_keys.update(keep_outputs)
   return tuple(
     output_key
-    for output_key in paths.output_paths
+    for output_key in config.output_paths
     if output_key not in retained_keys
   )
 
@@ -109,7 +110,7 @@ def _release_qgis_output_layers(output_root):
   if layer_ids_to_remove:
     project.removeMapLayers(layer_ids_to_remove)
     logger.info(
-      'Released Montreal FSA QGIS output layers. Count=%s Root=%s',
+      'Released NRCAN FSA QGIS output layers. Count=%s Root=%s',
       len(layer_ids_to_remove),
       output_root)
 
@@ -129,7 +130,7 @@ def _remove_output_directory(output_directory):
         raise
       delay = _DELETE_RETRY_DELAYS[attempt]
       logger.warning(
-        'Montreal FSA output is still locked; retrying deletion. '
+        'NRCAN FSA output is still locked; retrying deletion. '
         'Path=%s Attempt=%s Delay=%.2fs',
         output_directory,
         attempt + 1,
@@ -142,20 +143,24 @@ def cleanup_outputs(
         fsa,
         keep_outputs=None,
         validate_only=False,
-        release_qgis_layers=True):
-  """Delete unretained known outputs for one successfully completed FSA.
+        release_qgis_layers=True,
+        *,
+        city_name):
+  """Delete unretained known outputs for an explicit city's completed FSA.
 
   ``validate_only`` validates caller input without touching the filesystem.
   The application service uses it before starting a potentially long workflow.
   """
-  normalized_fsa = paths.normalize_fsa(fsa)
-  normalized_keep_outputs = _normalize_keep_outputs(keep_outputs)
-  cleanup_candidates = _cleanup_candidates(normalized_keep_outputs)
+  config = workflow_config.get_city_config(city_name)
+  city_display_name = config.city_name.replace('_', '-').title()
+  normalized_fsa = workflow_config.normalize_fsa(fsa)
+  normalized_keep_outputs = _normalize_keep_outputs(config, keep_outputs)
+  cleanup_candidates = _cleanup_candidates(config, normalized_keep_outputs)
   if validate_only:
     return ()
 
   output_root = Path(
-    paths.get_fsa_output_paths_dir(normalized_fsa)).resolve()
+    config.get_fsa_output_paths_dir(normalized_fsa)).resolve()
   deleted_output_paths = []
 
   if release_qgis_layers:
@@ -169,21 +174,22 @@ def cleanup_outputs(
     # deletion time as defense in depth against future configuration changes.
     if output_directory.parent != output_root:
       raise ValueError(
-        'Refusing to clean an output outside the Montreal FSA output '
+        f'Refusing to clean an output outside the {city_display_name} FSA output '
         f'directory: {output_directory}')
     if not output_directory.exists():
       continue
     if not output_directory.is_dir():
       raise ValueError(
-        f'Expected Montreal FSA output directory: {output_directory}')
+        f'Expected {city_display_name} FSA output directory: {output_directory}')
 
     _remove_output_directory(output_directory)
     deleted_output_paths.append(os.fspath(output_directory))
 
   logger.info(
-    'Cleaned Montreal FSA workflow outputs. FSA=%s Deleted=%s Retained=%s',
+    'Cleaned %s FSA workflow outputs. FSA=%s Deleted=%s Retained=%s',
+    city_display_name,
     normalized_fsa,
     len(deleted_output_paths),
-    sorted(set(paths.default_retained_output_keys).union(
+    sorted(set(config.default_retained_output_keys).union(
       normalized_keep_outputs)))
   return tuple(deleted_output_paths)

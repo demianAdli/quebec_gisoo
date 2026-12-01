@@ -19,6 +19,7 @@ from .application import (
     qgis_session,
     run_fsa_batch,
 )
+from .cities import SUPPORTED_CITIES, normalize_city_name
 from .logging_setup import configure_service_logging
 
 
@@ -32,7 +33,14 @@ def _build_parser():
         '--component',
         required=True,
         help=(
-            'Component package name, for example gatineau_fsa_gisoo.'))
+            'Component package name, for example quebec_nrcan_fsa_gisoo.'))
+    parser.add_argument(
+        '--city',
+        dest='city_name',
+        metavar='CITY',
+        help=(
+            'City identifier: ' + ', '.join(SUPPORTED_CITIES) + '. '
+            'Required for multi-city components.'))
     parser.add_argument(
         '--mode',
         default=GisComponentRunMode.STANDARDIZE.value,
@@ -56,7 +64,7 @@ def _build_parser():
         action='store_true',
         help=(
             'Discover and run every FSA configured by the selected '
-            'component.'))
+            'component and city, when provided.'))
     parser.add_argument(
         '--max-workers',
         type=int,
@@ -99,6 +107,20 @@ def main(argv=None):
         parser.error('--max-workers requires --fsas or --all-fsas.')
 
     try:
+        try:
+            if args.city_name is not None:
+                args.city_name = normalize_city_name(args.city_name)
+            args.component = GISCitiesApplicationService._normalize_component_name(
+                args.component)
+            GISCitiesApplicationService._validate_component_city_name(
+                component_name=args.component,
+                mode=GisComponentRunMode(args.mode),
+                cleanup_outputs=args.cleanup_outputs,
+                city_name=args.city_name)
+        except (TypeError, ValueError) as exc:
+            parser.error(str(exc))
+        city_kwargs = (
+            {'city_name': args.city_name} if args.city_name is not None else {})
         with qgis_session():
             if is_batch:
                 result = run_fsa_batch(
@@ -108,7 +130,8 @@ def main(argv=None):
                     max_workers=args.max_workers,
                     non_null_required_fields=args.drop_null_fields,
                     cleanup_outputs=args.cleanup_outputs,
-                    keep_outputs=args.keep_output)
+                    keep_outputs=args.keep_output,
+                    **city_kwargs)
             else:
                 result = GISCitiesApplicationService.run_component(
                     component_name=args.component,
@@ -116,18 +139,22 @@ def main(argv=None):
                     fsa=args.fsa,
                     non_null_required_fields=args.drop_null_fields,
                     cleanup_outputs=args.cleanup_outputs,
-                    keep_outputs=args.keep_output)
+                    keep_outputs=args.keep_output,
+                    **city_kwargs)
     except Exception as exc:
         logger.error(
-            'Direct quebec_gisoo execution failed. Component=%s Mode=%s '
+            'Direct quebec_gisoo execution failed. Component=%s City=%s Mode=%s '
             'FSA=%s Error=%s',
             args.component,
+            args.city_name,
             args.mode,
             args.fsa,
             exc)
         return 1
 
     print(f'Component: {result.component_name}')
+    if result.city_name is not None:
+        print(f'City: {result.city_name}')
     print(f'Mode: {result.mode if is_batch else result.mode.value}')
     if is_batch:
         print(f'FSAs: {len(result.results)}')

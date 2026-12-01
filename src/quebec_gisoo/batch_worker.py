@@ -47,22 +47,24 @@ class FsaBatchJobWorker:
             return False
 
         logger.info(
-            'Claimed FSA batch job. BatchId=%s Component=%s',
+            'Claimed FSA batch job. BatchId=%s Component=%s City=%s',
             job.batch_id,
-            job.component_name)
-        runner = FsaBatchRunner(
-            component_name=job.component_name,
-            mode=job.mode,
-            max_workers=job.max_workers,
-            non_null_required_fields=job.non_null_required_fields,
-            cleanup_outputs=job.cleanup_outputs,
-            keep_outputs=job.keep_outputs,
-            configure_worker_logging=True,
-            result_callback=lambda result: self.store.record_result(
-                job.batch_id,
-                self._result_to_dict(result)))
+            job.component_name,
+            job.city_name)
 
         try:
+            runner = FsaBatchRunner(
+                component_name=job.component_name,
+                city_name=job.city_name,
+                mode=job.mode,
+                max_workers=job.max_workers,
+                non_null_required_fields=job.non_null_required_fields,
+                cleanup_outputs=job.cleanup_outputs,
+                keep_outputs=job.keep_outputs,
+                configure_worker_logging=True,
+                result_callback=lambda result: self.store.record_result(
+                    job.batch_id,
+                    self._result_to_dict(result)))
             runner.validate_component()
             selected_fsas = runner.resolve_fsas(
                 None if job.all_fsas else job.requested_fsas)
@@ -70,13 +72,15 @@ class FsaBatchJobWorker:
             if not self.store.acquire_fsa_locks(
                     job.batch_id,
                     job.component_name,
-                    selected_fsas):
+                    selected_fsas,
+                    city_name=runner.city_name):
                 self.store.requeue_job(
                     job.batch_id,
                     'Waiting for another run to release an FSA output lock.')
                 logger.info(
-                    'Requeued locked FSA batch job. BatchId=%s',
-                    job.batch_id)
+                    'Requeued locked FSA batch job. BatchId=%s City=%s',
+                    job.batch_id,
+                    job.city_name)
                 return True
 
             result = runner.run(fsas=selected_fsas)
@@ -86,15 +90,17 @@ class FsaBatchJobWorker:
             self.store.set_results(job.batch_id, ordered_results)
             self.store.complete_job(job.batch_id, result.succeeded)
             logger.info(
-                'Completed FSA batch job. BatchId=%s Succeeded=%s Failed=%s',
+                'Completed FSA batch job. BatchId=%s City=%s Succeeded=%s Failed=%s',
                 job.batch_id,
+                job.city_name,
                 result.succeeded_count,
                 result.failed_count)
         except Exception as exc:
             logger.exception(
-                'FSA batch job failed. BatchId=%s Component=%s',
+                'FSA batch job failed. BatchId=%s Component=%s City=%s',
                 job.batch_id,
-                job.component_name)
+                job.component_name,
+                job.city_name)
             self.store.fail_job(
                 job.batch_id,
                 f'{type(exc).__name__}: {exc}')

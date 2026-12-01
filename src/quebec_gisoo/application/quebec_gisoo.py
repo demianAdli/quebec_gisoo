@@ -24,6 +24,8 @@ from time import perf_counter
 
 from sabu_chassis.logging import get_logger
 
+from ..cities import normalize_city_name
+
 
 logger = get_logger(__name__)
 
@@ -98,7 +100,8 @@ def _execute_component_worker(
         component_name,
         mode,
         fsa,
-        non_null_required_fields):
+        non_null_required_fields,
+        city_name=None):
     """Execute one component inside a disposable spawned process."""
     qgis_application = None
     try:
@@ -112,7 +115,8 @@ def _execute_component_worker(
             fsa=fsa,
             non_null_required_fields=non_null_required_fields,
             cleanup_outputs=False,
-            keep_outputs=None)
+            keep_outputs=None,
+            city_name=city_name)
     finally:
         _shutdown_worker_qgis(qgis_application)
 
@@ -121,7 +125,8 @@ def _run_component_in_fresh_process(
         component_name,
         mode,
         fsa,
-        non_null_required_fields):
+        non_null_required_fields,
+        city_name=None):
     """Run one component and wait until its QGIS process fully terminates."""
     spawn_context = multiprocessing.get_context('spawn')
     with ProcessPoolExecutor(
@@ -132,7 +137,8 @@ def _run_component_in_fresh_process(
             component_name,
             mode,
             fsa,
-            non_null_required_fields)
+            non_null_required_fields,
+            city_name=city_name)
         return future.result()
 
 
@@ -153,6 +159,7 @@ class GisComponentRunResult:
     standardized_output_path: str | None = None
     fsa: str | None = None
     cleaned_output_paths: tuple[str, ...] = ()
+    city_name: str | None = None
 
 
 class GisComponentError(RuntimeError):
@@ -184,7 +191,9 @@ class GISCitiesApplicationService:
             fsa=None,
             non_null_required_fields=None,
             cleanup_outputs=False,
-            keep_outputs=None):
+            keep_outputs=None,
+            *,
+            city_name=None):
         """Run a component workflow in independent or standardized mode.
 
         independent:
@@ -193,11 +202,16 @@ class GISCitiesApplicationService:
         standardize:
             Run workflow.run_workflow(), then
             contract_adapter.run_contract_adapter().
+
+        city_name is optional for existing components and required when a
+        selected component callable declares it as a required parameter.
         """
         normalized_component_name = cls._normalize_component_name(
             component_name)
         normalized_mode = cls._normalize_mode(mode)
         normalized_fsa = cls._normalize_fsa(fsa)
+        normalized_city_name = (
+            normalize_city_name(city_name) if city_name is not None else None)
         normalized_non_null_required_fields = (
             cls._normalize_non_null_required_fields(non_null_required_fields))
         normalized_cleanup_outputs = cls._normalize_cleanup_outputs(
@@ -207,6 +221,12 @@ class GISCitiesApplicationService:
             raise ValueError(
                 'keep_outputs requires cleanup_outputs=True.')
 
+        cls._validate_component_city_name(
+            component_name=normalized_component_name,
+            mode=normalized_mode,
+            cleanup_outputs=normalized_cleanup_outputs,
+            city_name=normalized_city_name)
+
         if normalized_cleanup_outputs:
             return cls._run_component_with_isolated_cleanup(
                 component_name=normalized_component_name,
@@ -214,26 +234,18 @@ class GISCitiesApplicationService:
                 fsa=normalized_fsa,
                 non_null_required_fields=(
                     normalized_non_null_required_fields),
-                keep_outputs=normalized_keep_outputs)
+                keep_outputs=normalized_keep_outputs,
+                city_name=normalized_city_name)
 
         run_t0 = perf_counter()
         logger.info(
-            'Starting GIS city component. Component=%s Mode=%s FSA=%s',
+            'Starting GIS city component. Component=%s City=%s Mode=%s FSA=%s',
             normalized_component_name,
+            normalized_city_name,
             normalized_mode.value,
             normalized_fsa)
 
         try:
-            cls._ensure_component_callable(
-                component_name=normalized_component_name,
-                module_name='workflow',
-                callable_name='run_workflow')
-            if normalized_mode == GisComponentRunMode.STANDARDIZE:
-                cls._ensure_component_callable(
-                    component_name=normalized_component_name,
-                    module_name='contract_adapter',
-                    callable_name='run_contract_adapter')
-
             workflow_runner = cls._import_component_callable(
                 component_name=normalized_component_name,
                 module_name='workflow',
@@ -242,7 +254,8 @@ class GISCitiesApplicationService:
                 runner=workflow_runner,
                 component_name=normalized_component_name,
                 callable_label='workflow.run_workflow',
-                fsa=normalized_fsa)
+                fsa=normalized_fsa,
+                city_name=normalized_city_name)
 
             standardized_output_path = None
             if normalized_mode == GisComponentRunMode.STANDARDIZE:
@@ -255,6 +268,7 @@ class GISCitiesApplicationService:
                     component_name=normalized_component_name,
                     callable_label='contract_adapter.run_contract_adapter',
                     fsa=normalized_fsa,
+                    city_name=normalized_city_name,
                     optional_kwargs={
                         'non_null_required_fields':
                             normalized_non_null_required_fields,
@@ -265,29 +279,33 @@ class GISCitiesApplicationService:
         except GisComponentError:
             logger.exception(
                 'GIS city component failed before execution completed. '
-                'Component=%s Mode=%s FSA=%s',
+                'Component=%s City=%s Mode=%s FSA=%s',
                 normalized_component_name,
+                normalized_city_name,
                 normalized_mode.value,
                 normalized_fsa)
             raise
         except (TypeError, ValueError):
             logger.exception(
                 'GIS city component run parameters rejected. Component=%s '
-                'Mode=%s FSA=%s',
+                'City=%s Mode=%s FSA=%s',
                 normalized_component_name,
+                normalized_city_name,
                 normalized_mode.value,
                 normalized_fsa)
             raise
         except Exception as exc:
             logger.exception(
                 'GIS city component execution failed. Component=%s Mode=%s '
-                'FSA=%s',
+                'City=%s FSA=%s',
                 normalized_component_name,
                 normalized_mode.value,
+                normalized_city_name,
                 normalized_fsa)
             raise GisComponentError(
                 'GIS city component execution failed: '
-                f'{normalized_component_name} ({normalized_mode.value})'
+                f'{normalized_component_name} ({normalized_mode.value}) '
+                f'City={normalized_city_name}'
             ) from exc
 
         result = GisComponentRunResult(
@@ -296,13 +314,15 @@ class GISCitiesApplicationService:
             workflow_output_path=workflow_output_path,
             fsa=normalized_fsa,
             standardized_output_path=standardized_output_path,
-            cleaned_output_paths=cleaned_output_paths)
+            cleaned_output_paths=cleaned_output_paths,
+            city_name=normalized_city_name)
 
         logger.info(
-            'Completed GIS city component. Component=%s Mode=%s '
+            'Completed GIS city component. Component=%s City=%s Mode=%s '
             'FSA=%s WorkflowOutput=%s StandardizedOutput=%s Cleaned=%s '
             'Elapsed=%.3fs',
             result.component_name,
+            result.city_name,
             result.mode.value,
             result.fsa,
             result.workflow_output_path,
@@ -318,20 +338,18 @@ class GISCitiesApplicationService:
             mode,
             fsa,
             non_null_required_fields,
-            keep_outputs):
+            keep_outputs,
+            city_name=None):
         """Run QGIS in a disposable process, then clean from the parent."""
         run_t0 = perf_counter()
         logger.info(
-            'Starting isolated GIS city component. Component=%s Mode=%s '
+            'Starting isolated GIS city component. Component=%s City=%s Mode=%s '
             'FSA=%s',
             component_name,
+            city_name,
             mode.value,
             fsa)
 
-        cls._ensure_component_callable(
-            component_name=component_name,
-            module_name='output_cleanup',
-            callable_name='cleanup_outputs')
         output_cleanup_runner = cls._import_component_callable(
             component_name=component_name,
             module_name='output_cleanup',
@@ -341,6 +359,7 @@ class GISCitiesApplicationService:
             component_name=component_name,
             callable_label='output_cleanup.cleanup_outputs',
             fsa=fsa,
+            city_name=city_name,
             optional_kwargs={
                 'keep_outputs': keep_outputs,
                 'validate_only': True,
@@ -352,25 +371,28 @@ class GISCitiesApplicationService:
                 component_name=component_name,
                 mode=mode.value,
                 fsa=fsa,
-                non_null_required_fields=non_null_required_fields)
+                non_null_required_fields=non_null_required_fields,
+                city_name=city_name)
         except (GisComponentError, TypeError, ValueError):
             logger.exception(
-                'Isolated GIS city component failed. Component=%s Mode=%s '
+                'Isolated GIS city component failed. Component=%s City=%s Mode=%s '
                 'FSA=%s',
                 component_name,
+                city_name,
                 mode.value,
                 fsa)
             raise
         except Exception as exc:
             logger.exception(
                 'Disposable GIS city component worker failed. Component=%s '
-                'Mode=%s FSA=%s',
+                'City=%s Mode=%s FSA=%s',
                 component_name,
+                city_name,
                 mode.value,
                 fsa)
             raise GisComponentError(
                 'Disposable GIS component worker failed: '
-                f'{component_name} ({mode.value})') from exc
+                f'{component_name} ({mode.value}) City={city_name}') from exc
 
         try:
             cleaned_output_paths = cls._run_component_callable(
@@ -378,6 +400,7 @@ class GISCitiesApplicationService:
                 component_name=component_name,
                 callable_label='output_cleanup.cleanup_outputs',
                 fsa=fsa,
+                city_name=city_name,
                 optional_kwargs={
                     'keep_outputs': keep_outputs,
                     'validate_only': False,
@@ -386,16 +409,18 @@ class GISCitiesApplicationService:
         except Exception as exc:
             logger.exception(
                 'GIS city component completed but output cleanup failed. '
-                'Component=%s Mode=%s FSA=%s WorkflowOutput=%s '
+                'Component=%s City=%s Mode=%s FSA=%s WorkflowOutput=%s '
                 'StandardizedOutput=%s',
                 component_name,
+                city_name,
                 mode.value,
                 fsa,
                 worker_result.workflow_output_path,
                 worker_result.standardized_output_path)
             raise GisComponentCleanupError(
                 'GIS component outputs were created, but cleanup failed: '
-                f'{component_name} ({mode.value}) FSA={fsa}') from exc
+                f'{component_name} ({mode.value}) City={city_name} '
+                f'FSA={fsa}') from exc
 
         result = GisComponentRunResult(
             component_name=worker_result.component_name,
@@ -403,11 +428,13 @@ class GISCitiesApplicationService:
             workflow_output_path=worker_result.workflow_output_path,
             standardized_output_path=worker_result.standardized_output_path,
             fsa=worker_result.fsa,
-            cleaned_output_paths=tuple(cleaned_output_paths or ()))
+            cleaned_output_paths=tuple(cleaned_output_paths or ()),
+            city_name=worker_result.city_name)
         logger.info(
-            'Completed isolated GIS city component. Component=%s Mode=%s '
+            'Completed isolated GIS city component. Component=%s City=%s Mode=%s '
             'FSA=%s Cleaned=%s Elapsed=%.3fs',
             result.component_name,
+            result.city_name,
             result.mode.value,
             result.fsa,
             len(result.cleaned_output_paths),
@@ -532,15 +559,85 @@ class GISCitiesApplicationService:
         return normalized_output_keys or None
 
     @classmethod
+    def _validate_component_city_name(
+            cls, component_name, mode, cleanup_outputs, city_name):
+        """Check selected callable signatures before any component work starts."""
+        callables = [('workflow', 'run_workflow')]
+        if mode == GisComponentRunMode.STANDARDIZE:
+            callables.append(('contract_adapter', 'run_contract_adapter'))
+        if cleanup_outputs:
+            callables.append(('output_cleanup', 'cleanup_outputs'))
+
+        for module_name, callable_name in callables:
+            declaration = cls._ensure_component_callable(
+                component_name, module_name, callable_name)
+            if declaration is not None:
+                arguments = declaration.args
+                supports_city = arguments.kwarg is not None or any(
+                    argument.arg == 'city_name'
+                    for argument in arguments.args + arguments.kwonlyargs)
+                positional = arguments.posonlyargs + arguments.args
+                required_count = len(positional) - len(arguments.defaults)
+                required = positional[:required_count] + [
+                    argument
+                    for argument, default in zip(
+                        arguments.kwonlyargs, arguments.kw_defaults)
+                    if default is None
+                ]
+                requires_city = any(
+                    argument.arg == 'city_name' for argument in required)
+                if any(argument.arg == 'city_name'
+                       for argument in arguments.posonlyargs):
+                    if city_name is not None or requires_city:
+                        raise GisComponentContractError(
+                            f'{component_name}.{module_name}.{callable_name} '
+                            'must accept city_name as a keyword argument.')
+            else:
+                # Non-source modules cannot be inspected without importing.
+                runner = cls._import_component_callable(
+                    component_name, module_name, callable_name)
+                supports_city = cls._callable_accepts_parameter(
+                    runner, 'city_name')
+                requires_city = cls._callable_requires_parameter(
+                    runner, 'city_name')
+            cls._validate_callable_city_name(
+                component_name=component_name,
+                callable_label=f'{module_name}.{callable_name}',
+                city_name=city_name,
+                supports_city=supports_city,
+                requires_city=requires_city)
+
+    @staticmethod
+    def _validate_callable_city_name(
+            component_name, callable_label, city_name,
+            supports_city, requires_city):
+        if city_name is None and requires_city:
+            raise ValueError(
+                'city_name is required for GIS city component: '
+                f'{component_name} ({callable_label}).')
+        if city_name is not None and not supports_city:
+            raise ValueError(
+                'city_name is not supported by GIS city component: '
+                f'{component_name} ({callable_label}).')
+
+    @classmethod
     def _run_component_callable(
             cls,
             runner,
             component_name,
             callable_label,
             fsa,
-            optional_kwargs=None):
+            optional_kwargs=None,
+            *,
+            city_name=None):
         supports_fsa = cls._callable_accepts_parameter(runner, 'fsa')
         requires_fsa = cls._callable_requires_parameter(runner, 'fsa')
+        cls._validate_callable_city_name(
+            component_name=component_name,
+            callable_label=callable_label,
+            city_name=city_name,
+            supports_city=cls._callable_accepts_parameter(runner, 'city_name'),
+            requires_city=cls._callable_requires_parameter(runner, 'city_name'))
         optional_kwargs = optional_kwargs or {}
         supported_optional_kwargs = {
             name: value
@@ -548,6 +645,8 @@ class GISCitiesApplicationService:
             if value is not None
             and cls._callable_accepts_parameter(runner, name)
         }
+        if city_name is not None:
+            supported_optional_kwargs['city_name'] = city_name
 
         if fsa is None:
             if requires_fsa:
@@ -562,9 +661,10 @@ class GISCitiesApplicationService:
                 f'{component_name}.')
         logger.info(
             'Running GIS city component callable with FSA. Component=%s '
-            'Callable=%s FSA=%s',
+            'Callable=%s City=%s FSA=%s',
             component_name,
             callable_label,
+            city_name,
             fsa)
         return runner(fsa=fsa, **supported_optional_kwargs)
 
@@ -613,7 +713,7 @@ class GISCitiesApplicationService:
                 f'GIS city component {component_name} is missing '
                 f'{module_name}.py.')
 
-        cls._ensure_module_declares_callable(
+        return cls._ensure_module_declares_callable(
             component_name=component_name,
             module_name=module_name,
             module_path=module_path,
@@ -672,7 +772,7 @@ class GISCitiesApplicationService:
         for node in module_tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if node.name == callable_name:
-                    return
+                    return node
 
         raise GisComponentContractError(
             f'GIS city component {component_name}.{module_name} must define '

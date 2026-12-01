@@ -18,6 +18,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from ..cities import normalize_city_name
+
 
 JOB_STORE_PATH_ENV = 'QUEBEC_GISOO_JOB_STORE_PATH'
 DEFAULT_JOB_STORE_PATH = os.path.abspath(
@@ -67,6 +69,7 @@ class BatchJob:
     started_at: str | None
     finished_at: str | None
     worker_id: str | None
+    city_name: str | None = None
 
     @property
     def total_count(self):
@@ -90,6 +93,7 @@ class BatchJob:
         return {
             'batch_id': self.batch_id,
             'component_name': self.component_name,
+            'city_name': self.city_name,
             'mode': self.mode,
             'status': self.status,
             'all_fsas': self.all_fsas,
@@ -140,9 +144,21 @@ class SqliteBatchJobStore:
             connection.close()
 
     def _initialize(self):
+        lock_table_sql = """
+            CREATE TABLE IF NOT EXISTS fsa_execution_locks (
+                component_name TEXT NOT NULL,
+                city_name TEXT NOT NULL DEFAULT '',
+                fsa TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                acquired_at TEXT NOT NULL,
+                PRIMARY KEY(component_name, city_name, fsa)
+            )
+        """
         with self._connect() as connection:
             connection.execute('PRAGMA journal_mode = WAL')
-            connection.executescript(
+            # Serialize initialization and keep schema upgrades atomic.
+            connection.execute('BEGIN IMMEDIATE')
+            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS batch_jobs (
                     batch_id TEXT PRIMARY KEY,
@@ -162,18 +178,40 @@ class SqliteBatchJobStore:
                     updated_at TEXT NOT NULL,
                     started_at TEXT,
                     finished_at TEXT,
-                    worker_id TEXT
-                );
-                CREATE INDEX IF NOT EXISTS idx_batch_jobs_status_created
-                    ON batch_jobs(status, created_at);
-                CREATE TABLE IF NOT EXISTS fsa_execution_locks (
-                    component_name TEXT NOT NULL,
-                    fsa TEXT NOT NULL,
-                    owner_id TEXT NOT NULL,
-                    acquired_at TEXT NOT NULL,
-                    PRIMARY KEY(component_name, fsa)
-                );
+                    worker_id TEXT,
+                    city_name TEXT
+                )
                 """)
+            connection.execute(
+                'CREATE INDEX IF NOT EXISTS idx_batch_jobs_status_created '
+                'ON batch_jobs(status, created_at)')
+            job_columns = {
+                row['name']
+                for row in connection.execute('PRAGMA table_info(batch_jobs)')
+            }
+            if 'city_name' not in job_columns:
+                connection.execute(
+                    'ALTER TABLE batch_jobs ADD COLUMN city_name TEXT')
+
+            connection.execute(lock_table_sql)
+            lock_columns = {
+                row['name'] for row in connection.execute(
+                    'PRAGMA table_info(fsa_execution_locks)')
+            }
+            if 'city_name' not in lock_columns:
+                connection.execute(
+                    'ALTER TABLE fsa_execution_locks '
+                    'RENAME TO fsa_execution_locks_legacy')
+                connection.execute(lock_table_sql)
+                connection.execute(
+                    """
+                    INSERT INTO fsa_execution_locks (
+                        component_name, city_name, fsa, owner_id, acquired_at
+                    )
+                    SELECT component_name, '', fsa, owner_id, acquired_at
+                    FROM fsa_execution_locks_legacy
+                    """)
+                connection.execute('DROP TABLE fsa_execution_locks_legacy')
 
     @staticmethod
     def _row_to_job(row):
@@ -206,7 +244,8 @@ class SqliteBatchJobStore:
             updated_at=row['updated_at'],
             started_at=row['started_at'],
             finished_at=row['finished_at'],
-            worker_id=row['worker_id'])
+            worker_id=row['worker_id'],
+            city_name=row['city_name'])
 
     def create_job(
             self,
@@ -217,22 +256,27 @@ class SqliteBatchJobStore:
             max_workers,
             non_null_required_fields=None,
             cleanup_outputs=False,
-            keep_outputs=None):
+            keep_outputs=None,
+            *,
+            city_name=None):
+        normalized_city_name = (
+            normalize_city_name(city_name) if city_name is not None else None)
         batch_id = uuid.uuid4().hex
         now = _utc_now()
         with self._connect() as connection:
             connection.execute(
                 """
                 INSERT INTO batch_jobs (
-                    batch_id, component_name, mode, requested_fsas_json,
+                    batch_id, component_name, city_name, mode, requested_fsas_json,
                     all_fsas, max_workers, non_null_fields_json,
                     cleanup_outputs, keep_outputs_json, status,
                     results_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     batch_id,
                     component_name,
+                    normalized_city_name,
                     mode,
                     (_json_dump(list(requested_fsas))
                      if requested_fsas is not None else None),
@@ -376,8 +420,12 @@ class SqliteBatchJobStore:
                 """,
                 (QUEUED, now, error, batch_id))
 
-    def acquire_fsa_locks(self, owner_id, component_name, fsas):
+    def acquire_fsa_locks(
+            self, owner_id, component_name, fsas, *, city_name=None):
         normalized_fsas = tuple(fsas)
+        # A non-null legacy scope keeps SQLite uniqueness effective.
+        city_key = (
+            normalize_city_name(city_name) if city_name is not None else '')
         now = _utc_now()
         with self._connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
@@ -387,11 +435,13 @@ class SqliteBatchJobStore:
                     f"""
                     SELECT fsa, owner_id FROM fsa_execution_locks
                     WHERE component_name = ?
+                      AND city_name = ?
                       AND fsa IN ({placeholders})
                       AND owner_id != ?
                     LIMIT 1
                     """,
-                    (component_name, *normalized_fsas, owner_id)).fetchone()
+                    (component_name, city_key, *normalized_fsas, owner_id)
+                ).fetchone()
                 if conflict is not None:
                     connection.rollback()
                     return False
@@ -399,10 +449,10 @@ class SqliteBatchJobStore:
                 connection.execute(
                     """
                     INSERT OR REPLACE INTO fsa_execution_locks (
-                        component_name, fsa, owner_id, acquired_at
-                    ) VALUES (?, ?, ?, ?)
+                        component_name, city_name, fsa, owner_id, acquired_at
+                    ) VALUES (?, ?, ?, ?, ?)
                     """,
-                    (component_name, fsa, owner_id, now))
+                    (component_name, city_key, fsa, owner_id, now))
             connection.commit()
         return True
 

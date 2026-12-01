@@ -1,8 +1,8 @@
 """
 quebec_gisoo package
-Municipality: Gatineau FSA
+Municipalities: Gatineau, Trois-Rivieres and Saint-Jerome
 workflow module
-Cleaning and updating Gatineau buildings by FSA district.
+Cleaning and updating buildings by FSA district.
 
 Project Designer and Developer: Alireza Adli
 alireza.adli@mail.concordia.ca
@@ -12,6 +12,7 @@ www.demianadli.com
 
 import argparse
 import os
+import sys
 from contextlib import contextmanager
 from time import perf_counter
 
@@ -20,36 +21,29 @@ from citygisoo.scrub_layer_class import ScrubLayer
 from sabu_chassis.logging import configure_logging, get_logger
 
 try:
-  from . import workflow_config as paths
+  from ..cities import SUPPORTED_CITIES, normalize_city_name
+  from . import workflow_config
 except ImportError:
-  import workflow_config as paths
+  from quebec_gisoo.cities import SUPPORTED_CITIES, normalize_city_name
+  import workflow_config
 
 
 logger = get_logger(__name__)
 
 
-@contextmanager
-def _workflow_step(step_name, fsa):
-  step_t0 = perf_counter()
-  logger.info('Starting Gatineau %s workflow step: %s.', fsa, step_name)
-  try:
-    yield
-  except Exception:
-    logger.error(
-      'Failed Gatineau %s workflow step: %s after %.3fs.',
-      fsa,
-      step_name,
-      perf_counter() - step_t0)
-    raise
-  logger.info(
-    'Completed Gatineau %s workflow step: %s in %.3fs.',
-    fsa,
-    step_name,
-    perf_counter() - step_t0)
-
-
 def _log_layer_summary(layer):
   logger.info('%s', layer)
+
+
+def _ensure_source_id(layer, field_name):
+  """Add a missing workflow identifier to a clipped output layer only."""
+  if layer.layer.fields().indexFromName(field_name) < 0:
+    layer.assign_field_expression(
+      target_field=field_name,
+      expression="replace(replace(uuid(), '{', ''), '}', '')",
+      field_type=10,
+      field_length=36)
+    logger.info('Generated missing %s identifiers for %s.', field_name, layer.layer_name)
 
 
 def _resolve_output_key(output_key, fsa):
@@ -69,9 +63,9 @@ def _create_geopackage_output_paths(output_paths, output_paths_dir, fsa):
   output_paths.update(resolved_output_paths)
 
 
-def _load_output_layer(output_paths, output_key, fsa, layer_name=None):
+def _load_output_layer(config, output_paths, output_key, fsa, layer_name=None):
   loaded_layer = ScrubLayer(
-    paths.qgis_path,
+    config.qgis_path,
     output_paths[output_key],
     layer_name or f'{output_key}_{fsa}')
   loaded_layer.create_spatial_index()
@@ -79,15 +73,45 @@ def _load_output_layer(output_paths, output_key, fsa, layer_name=None):
   return loaded_layer
 
 
-def run_workflow(fsa):
-  """Run the Gatineau FSA GISOO cleaning workflow."""
-  normalized_fsa = paths.normalize_fsa(fsa)
-  output_paths = dict(paths.output_paths)
-  output_paths_dir = paths.get_fsa_output_paths_dir(normalized_fsa)
+def run_workflow(fsa, *, city_name):
+  """Run the NRCAN FSA GISOO cleaning workflow for an explicit city."""
+  config = workflow_config.get_city_config(city_name)
+  city_name = config.city_name
+  city_display_name = city_name.replace('_', '-').title()
+
+  @contextmanager
+  def _workflow_step(step_name, fsa):
+    step_t0 = perf_counter()
+    logger.info(
+      'Starting %s %s workflow step: %s.',
+      city_display_name,
+      fsa,
+      step_name)
+    try:
+      yield
+    except Exception:
+      logger.exception(
+        'Failed %s %s workflow step: %s after %.3fs.',
+        city_display_name,
+        fsa,
+        step_name,
+        perf_counter() - step_t0)
+      raise
+    logger.info(
+      'Completed %s %s workflow step: %s in %.3fs.',
+      city_display_name,
+      fsa,
+      step_name,
+      perf_counter() - step_t0)
+
+  normalized_fsa = workflow_config.normalize_fsa(fsa)
+  output_paths = dict(config.output_paths)
+  output_paths_dir = config.get_fsa_output_paths_dir(normalized_fsa)
   processor = GeoPackageFeatureProcessor()
   workflow_t0 = perf_counter()
   logger.info(
-    'Starting Gatineau FSA GISOO workflow. FSA=%s Output directory=%s',
+    'Starting %s FSA GISOO workflow. FSA=%s Output directory=%s',
+    city_display_name,
     normalized_fsa,
     output_paths_dir)
 
@@ -99,75 +123,84 @@ def run_workflow(fsa):
         normalized_fsa)
 
     with _workflow_step('load input layers', normalized_fsa):
-      roll_Gatineau = ScrubLayer(
-        paths.qgis_path,
-        paths.input_paths['gatineau_property_roll_2025'],
-        'roll_Gatineau')
-      nrcan_Gatineau = ScrubLayer(
-        paths.qgis_path,
-        paths.input_paths['gatineau_nrcan_heights'],
-        'nrcan_Gatineau')
-      usage_Gatineau = ScrubLayer(
-        paths.qgis_path,
-        paths.input_paths['gatineau_mahm_usage_2026_gpkg'],
-        'usage_Gatineau')
+      roll_city = ScrubLayer(
+        config.qgis_path,
+        config.input_paths['roll'],
+        f'roll_{city_name}')
+      nrcan_city = ScrubLayer(
+        config.qgis_path,
+        config.input_paths['nrcan'],
+        f'nrcan_{city_name}')
+      usage_city = ScrubLayer(
+        config.qgis_path,
+        config.input_paths['usage'],
+        f'usage_{city_name}')
       fsa_layer = ScrubLayer(
-        paths.qgis_path,
-        paths.input_paths['fsa'],
+        config.qgis_path,
+        config.input_paths['fsa'],
         'fsa_boundaries')
-      _log_layer_summary(roll_Gatineau)
-      _log_layer_summary(nrcan_Gatineau)
-      _log_layer_summary(usage_Gatineau)
+      _log_layer_summary(roll_city)
+      _log_layer_summary(nrcan_city)
+      _log_layer_summary(usage_city)
       _log_layer_summary(fsa_layer)
 
     with _workflow_step('extract FSA boundary', normalized_fsa):
       fsa_layer.extract_by_attribute(
-        paths.fsa_field_name,
+        config.fsa_field_name,
         '=',
         normalized_fsa,
         output_paths['fsa_boundary'])
       fsa_boundary = _load_output_layer(
+        config,
         output_paths,
         'fsa_boundary',
         normalized_fsa)
       if fsa_boundary.data_count != 1:
         raise ValueError(
-          f'Expected exactly one Gatineau FSA boundary for {normalized_fsa}; '
+          f'Expected exactly one {city_display_name} FSA boundary '
+          f'for {normalized_fsa}; '
           f'found {fsa_boundary.data_count}.')
 
     with _workflow_step('clip input layers to FSA boundary', normalized_fsa):
-      nrcan_Gatineau.clip_layer(
+      nrcan_city.clip_layer(
         fsa_boundary.layer_path,
         output_paths['nrcan'])
       nrcan = _load_output_layer(
+        config,
         output_paths,
         'nrcan',
         normalized_fsa,
         layer_name=f'nrcan_clipped_{normalized_fsa}')
+      _ensure_source_id(nrcan, 'nrcan_id')
 
       nrcan.duplicate_layer(output_paths['nrcan_preserved'])
       nrcan_preserved = _load_output_layer(
+        config,
         output_paths,
         'nrcan_preserved',
         normalized_fsa)
 
-      roll_Gatineau.clip_layer(
+      roll_city.clip_layer(
         fsa_boundary.layer_path,
         output_paths['roll'])
       roll = _load_output_layer(
+        config,
         output_paths,
         'roll',
         normalized_fsa,
         layer_name=f'roll_clipped_{normalized_fsa}')
+      _ensure_source_id(roll, 'roll_id')
 
-      usage_Gatineau.clip_layer(
+      usage_city.clip_layer(
         fsa_boundary.layer_path,
         output_paths['usage'])
       usage = _load_output_layer(
+        config,
         output_paths,
         'usage',
         normalized_fsa,
         layer_name=f'usage_clipped_{normalized_fsa}')
+      _ensure_source_id(usage, 'usage_id')
 
     with _workflow_step('remove excluded roll codes', normalized_fsa):
       for roll_code in ('9100', '4561', '6242', '4829', '1701'):
@@ -178,6 +211,7 @@ def run_workflow(fsa):
     with _workflow_step('fix nrcan geometries', normalized_fsa):
       nrcan.fix_geometries(output_paths['nrcan_fixed'])
       nrcan_fixed = _load_output_layer(
+        config,
         output_paths,
         'nrcan_fixed',
         normalized_fsa)
@@ -188,6 +222,7 @@ def run_workflow(fsa):
     with _workflow_step('duplicate fixed nrcan for preservation', normalized_fsa):
       nrcan_fixed.duplicate_layer(output_paths['nrcan_preserved_fixed'])
       nrcan_preserved_fixed = _load_output_layer(
+        config,
         output_paths,
         'nrcan_preserved_fixed',
         normalized_fsa)
@@ -195,6 +230,7 @@ def run_workflow(fsa):
     with _workflow_step('fix usage geometries', normalized_fsa):
       usage.fix_geometries(output_paths['usage_fixed'])
       usage_fixed = _load_output_layer(
+        config,
         output_paths,
         'usage_fixed',
         normalized_fsa)
@@ -208,6 +244,7 @@ def run_workflow(fsa):
     with _workflow_step('duplicate filtered usage', normalized_fsa):
       usage_fixed.duplicate_layer(output_paths['usage_dup_fixed'])
       usage_dup_fixed = _load_output_layer(
+        config,
         output_paths,
         'usage_dup_fixed',
         normalized_fsa)
@@ -224,6 +261,7 @@ def run_workflow(fsa):
         include_matches=False,
         layer_name=f'usage_margin_san_{normalized_fsa}')
       usage_margin_san = _load_output_layer(
+        config,
         output_paths,
         'usage_margin_san',
         normalized_fsa)
@@ -234,6 +272,7 @@ def run_workflow(fsa):
         overlay_layer=usage_margin_san,
         output_path=output_paths['usage_clean'])
       usage_clean = _load_output_layer(
+        config,
         output_paths,
         'usage_clean',
         normalized_fsa)
@@ -249,6 +288,7 @@ def run_workflow(fsa):
         output_path=output_paths['usage_margin'],
         layer_name=f'usage_margin_{normalized_fsa}')
       usage_margin = _load_output_layer(
+        config,
         output_paths,
         'usage_margin',
         normalized_fsa)
@@ -268,6 +308,7 @@ def run_workflow(fsa):
         output_path=output_paths['usage_only'],
         layer_name=f'usage_only_{normalized_fsa}')
       usage_only = _load_output_layer(
+        config,
         output_paths,
         'usage_only',
         normalized_fsa)
@@ -283,6 +324,7 @@ def run_workflow(fsa):
         include_matches=False,
         layer_name=f'roll_only_{normalized_fsa}')
       roll_only = _load_output_layer(
+        config,
         output_paths,
         'roll_only',
         normalized_fsa)
@@ -296,6 +338,7 @@ def run_workflow(fsa):
         join_method='one-to-many',
         prefix='ro_')
       usage_roll_only_all = _load_output_layer(
+        config,
         output_paths,
         'usage_roll_only_all',
         normalized_fsa)
@@ -310,6 +353,7 @@ def run_workflow(fsa):
         output_path=output_paths['usage_roll_only'],
         layer_name=f'usage_roll_only_{normalized_fsa}')
       usage_roll_only = _load_output_layer(
+        config,
         output_paths,
         'usage_roll_only',
         normalized_fsa)
@@ -323,6 +367,7 @@ def run_workflow(fsa):
         include_null=False,
         layer_name=f'usage_roll_only_unique_{normalized_fsa}')
       usage_roll_only_unique = _load_output_layer(
+        config,
         output_paths,
         'usage_roll_only_unique',
         normalized_fsa)
@@ -332,6 +377,7 @@ def run_workflow(fsa):
         overlay_layer=roll_only,
         output_path=output_paths['roll_clean'])
       roll_clean = _load_output_layer(
+        config,
         output_paths,
         'roll_clean',
         normalized_fsa)
@@ -353,6 +399,7 @@ def run_workflow(fsa):
         prefix='r_',
         output_path=output_paths['usage_roll'])
       usage_roll = _load_output_layer(
+        config,
         output_paths,
         'usage_roll',
         normalized_fsa)
@@ -366,6 +413,7 @@ def run_workflow(fsa):
         ],
         output_path=output_paths['usage_roll_all'])
       usage_roll_all = _load_output_layer(
+        config,
         output_paths,
         'usage_roll_all',
         normalized_fsa)
@@ -382,6 +430,7 @@ def run_workflow(fsa):
       usage_dup_fixed.delete_duplicate_geometries(
         output_paths['usage_dup_clean'])
       clean_usage_dup = _load_output_layer(
+        config,
         output_paths,
         'usage_dup_clean',
         normalized_fsa)
@@ -393,6 +442,7 @@ def run_workflow(fsa):
         output_path=output_paths['inter_nrcan'],
         overlay_fields=['usage_id'])
       inter_nrcan = _load_output_layer(
+        config,
         output_paths,
         'inter_nrcan',
         normalized_fsa)
@@ -466,6 +516,7 @@ def run_workflow(fsa):
         output_path=output_paths['inter_summary'],
         layer_name=f'inter_summary_{normalized_fsa}')
       inter_summary = _load_output_layer(
+        config,
         output_paths,
         'inter_summary',
         normalized_fsa)
@@ -535,6 +586,7 @@ def run_workflow(fsa):
         join_method='first match',
         discard_nonmatching=False)
       summary_joined = _load_output_layer(
+        config,
         output_paths,
         'summary_joined',
         normalized_fsa)
@@ -550,6 +602,7 @@ def run_workflow(fsa):
         output_path=output_paths['inter_kept'],
         layer_name=f'inter_kept_{normalized_fsa}')
       inter_kept = _load_output_layer(
+        config,
         output_paths,
         'inter_kept',
         normalized_fsa)
@@ -566,6 +619,7 @@ def run_workflow(fsa):
         ],
         output_path=output_paths['nrcan_joined_summary'])
       nrcan_joined_summary = _load_output_layer(
+        config,
         output_paths,
         'nrcan_joined_summary',
         normalized_fsa)
@@ -579,6 +633,7 @@ def run_workflow(fsa):
         output_path=output_paths['nrcan_restored'],
         layer_name=f'nrcan_restored_{normalized_fsa}')
       nrcan_restored = _load_output_layer(
+        config,
         output_paths,
         'nrcan_restored',
         normalized_fsa)
@@ -594,6 +649,7 @@ def run_workflow(fsa):
         output_path=output_paths['dominant_parts'],
         layer_name=f'dominant_parts_{normalized_fsa}')
       dominant_parts = _load_output_layer(
+        config,
         output_paths,
         'dominant_parts',
         normalized_fsa)
@@ -608,6 +664,7 @@ def run_workflow(fsa):
         join_fields=['usage_id'],
         output_path=output_paths['nrcan_restored_with_usage_id'])
       nrcan_restored_with_usage_id = _load_output_layer(
+        config,
         output_paths,
         'nrcan_restored_with_usage_id',
         normalized_fsa)
@@ -623,6 +680,7 @@ def run_workflow(fsa):
         ],
         output_path=output_paths['nrcan_intersected'])
       nrcan_intersected = _load_output_layer(
+        config,
         output_paths,
         'nrcan_intersected',
         normalized_fsa,
@@ -643,6 +701,7 @@ def run_workflow(fsa):
       nrcan_intersected.point_on_surface(
         output_path=output_paths['nrcan_intersected_points'])
       nrcan_intersected_points = _load_output_layer(
+        config,
         output_paths,
         'nrcan_intersected_points',
         normalized_fsa,
@@ -670,6 +729,7 @@ def run_workflow(fsa):
         expression=unresolved_usage_roll_expression,
         output_path=output_paths['usage_roll_all_unresolved'])
       usage_roll_all_unresolved = _load_output_layer(
+        config,
         output_paths,
         'usage_roll_all_unresolved',
         normalized_fsa)
@@ -679,6 +739,7 @@ def run_workflow(fsa):
         expression=f'NOT ({unresolved_usage_roll_expression})',
         output_path=output_paths['usage_roll_all_resolved'])
       usage_roll_all_resolved = _load_output_layer(
+        config,
         output_paths,
         'usage_roll_all_resolved',
         normalized_fsa)
@@ -689,6 +750,7 @@ def run_workflow(fsa):
           f"NOT overlay_within('{usage_roll_all_unresolved.layer_name}')"),
         output_path=output_paths['nrcan_points_resolved'])
       nrcan_points_resolved = _load_output_layer(
+        config,
         output_paths,
         'nrcan_points_resolved',
         normalized_fsa)
@@ -699,6 +761,7 @@ def run_workflow(fsa):
         output_path=output_paths['nrcan_points_unresolved'],
         predicate='within')
       nrcan_points_unresolved = _load_output_layer(
+        config,
         output_paths,
         'nrcan_points_unresolved',
         normalized_fsa)
@@ -712,6 +775,7 @@ def run_workflow(fsa):
         join_method='one-to-many',
         prefix='ur_')
       nrcan_in_usage_roll_points = _load_output_layer(
+        config,
         output_paths,
         'nrcan_in_usage_roll_points',
         normalized_fsa)
@@ -731,6 +795,7 @@ def run_workflow(fsa):
         output_path=output_paths['nrcan_unresolved'],
         output_geometry_type='polygon')
       nrcan_unresolved = _load_output_layer(
+        config,
         output_paths,
         'nrcan_unresolved',
         normalized_fsa)
@@ -742,6 +807,7 @@ def run_workflow(fsa):
         output_path=output_paths['nrcan_usage_roll_with_missing'],
         output_geometry_type='polygon')
       nrcan_usage_roll_with_missing = _load_output_layer(
+        config,
         output_paths,
         'nrcan_usage_roll_with_missing',
         normalized_fsa,
@@ -758,6 +824,7 @@ def run_workflow(fsa):
         include_matches=False,
         layer_name=f'usage_roll_all_only_{normalized_fsa}')
       usage_roll_all_only = _load_output_layer(
+        config,
         output_paths,
         'usage_roll_all_only',
         normalized_fsa)
@@ -771,6 +838,7 @@ def run_workflow(fsa):
         ],
         output_path=output_paths['nrcan_usage_roll'])
       nrcan_usage_roll = _load_output_layer(
+        config,
         output_paths,
         'nrcan_usage_roll',
         normalized_fsa)
@@ -780,6 +848,7 @@ def run_workflow(fsa):
       usage_roll_all_unresolved.delete_duplicate_geometries(
         output_path=output_paths['usage_roll_unresolved_areas'])
       usage_roll_unresolved_areas = _load_output_layer(
+        config,
         output_paths,
         'usage_roll_unresolved_areas',
         normalized_fsa)
@@ -800,6 +869,7 @@ def run_workflow(fsa):
         join_method='one-to-one-first',
         join_fields=['group_id'])
       usage_roll_all_unresolved_grouped = _load_output_layer(
+        config,
         output_paths,
         'usage_roll_all_unresolved_grouped',
         normalized_fsa)
@@ -813,6 +883,7 @@ def run_workflow(fsa):
         output_path=output_paths['nrcan_unresolved_grouped'],
         overlay_fields=['group_id'])
       nrcan_unresolved_grouped = _load_output_layer(
+        config,
         output_paths,
         'nrcan_unresolved_grouped',
         normalized_fsa)
@@ -823,6 +894,7 @@ def run_workflow(fsa):
         expression='"bldgarea" >= 50 AND "bldgarea" <= 100',
         output_path=output_paths['nrcan_unresolved_preferred'])
       nrcan_unresolved_preferred = _load_output_layer(
+        config,
         output_paths,
         'nrcan_unresolved_preferred',
         normalized_fsa)
@@ -848,6 +920,7 @@ def run_workflow(fsa):
         expression='"bldgarea" > 140',
         output_path=output_paths['nrcan_unresolved_oversized'])
       nrcan_unresolved_oversized = _load_output_layer(
+        config,
         output_paths,
         'nrcan_unresolved_oversized',
         normalized_fsa)
@@ -863,6 +936,7 @@ def run_workflow(fsa):
         output_path=output_paths['nrcan_unresolved_oversized_projected'],
         source_fid_field='subdivision_source_fid')
       nrcan_unresolved_oversized_projected = _load_output_layer(
+        config,
         output_paths,
         'nrcan_unresolved_oversized_projected',
         normalized_fsa)
@@ -873,6 +947,7 @@ def run_workflow(fsa):
         area_abs_tol_m2=1e-6,
         inspection_mode=False)
       nrcan_unresolved_subdivided = _load_output_layer(
+        config,
         output_paths,
         'nrcan_unresolved_subdivided',
         normalized_fsa)
@@ -882,6 +957,7 @@ def run_workflow(fsa):
       nrcan_unresolved_subdivided.multipart_to_singleparts(
         output_paths['nrcan_unresolved_subdivided_singleparts'])
       nrcan_unresolved_subdivided_singleparts = _load_output_layer(
+        config,
         output_paths,
         'nrcan_unresolved_subdivided_singleparts',
         normalized_fsa)
@@ -904,6 +980,7 @@ def run_workflow(fsa):
         expression='"bldgarea" <= 140',
         output_path=output_paths['nrcan_unresolved_original_candidates'])
       nrcan_unresolved_original_candidates = _load_output_layer(
+        config,
         output_paths,
         'nrcan_unresolved_original_candidates',
         normalized_fsa)
@@ -918,6 +995,7 @@ def run_workflow(fsa):
         output_path=output_paths['nrcan_unresolved_candidates'],
         crs='EPSG:32189')
       nrcan_unresolved_candidates = _load_output_layer(
+        config,
         output_paths,
         'nrcan_unresolved_candidates',
         normalized_fsa)
@@ -953,6 +1031,7 @@ def run_workflow(fsa):
         geometry_from='paired',
         overwrite=True)
       usage_roll_nrcan_unresolved_resolved = _load_output_layer(
+        config,
         output_paths,
         'usage_roll_nrcan_unresolved_resolved',
         normalized_fsa)
@@ -962,6 +1041,7 @@ def run_workflow(fsa):
       usage_roll_nrcan_unresolved_resolved.duplicate_layer(
         output_paths[cleaned_output_key])
       usage_roll_nrcan_unresolved_resolved_cleaned = _load_output_layer(
+        config,
         output_paths,
         cleaned_output_key,
         normalized_fsa)
@@ -1019,6 +1099,7 @@ def run_workflow(fsa):
         ],
         output_path=output_paths['nrcan_usage_roll_merged'])
       nrcan_usage_roll = _load_output_layer(
+        config,
         output_paths,
         'nrcan_usage_roll_merged',
         normalized_fsa)
@@ -1067,7 +1148,7 @@ def run_workflow(fsa):
         field_type=10,
         field_length=32)
 
-    final_output_key = f'gatineau_{normalized_fsa}_gisoo'
+    final_output_key = f'{city_name}_{normalized_fsa}_gisoo'
     with _workflow_step('create finalized GISOO layer', normalized_fsa):
       processor.extract_where(
         source_layer=nrcan_usage_roll,
@@ -1075,6 +1156,7 @@ def run_workflow(fsa):
         output_path=output_paths[final_output_key],
         layer_name=final_output_key)
       finalized_layer = _load_output_layer(
+        config,
         output_paths,
         final_output_key,
         normalized_fsa,
@@ -1082,13 +1164,15 @@ def run_workflow(fsa):
 
   except Exception:
     logger.exception(
-      'Gatineau FSA GISOO workflow failed. FSA=%s',
+      '%s FSA GISOO workflow failed. FSA=%s',
+      city_display_name,
       normalized_fsa)
     raise
 
   output_path = finalized_layer.layer_path
   logger.info(
-    'Completed Gatineau FSA GISOO workflow. FSA=%s Output=%s Elapsed=%.3fs',
+    'Completed %s FSA GISOO workflow. FSA=%s Output=%s Elapsed=%.3fs',
+    city_display_name,
     normalized_fsa,
     output_path,
     perf_counter() - workflow_t0)
@@ -1097,11 +1181,17 @@ def run_workflow(fsa):
 
 def _build_parser():
   parser = argparse.ArgumentParser(
-    description='Run the Gatineau FSA GISOO workflow directly.')
+    description='Run the NRCAN FSA GISOO workflow directly.')
+  parser.add_argument(
+    '--city',
+    dest='city_name',
+    required=True,
+    metavar='CITY',
+    help='City identifier: ' + ', '.join(SUPPORTED_CITIES) + '.')
   parser.add_argument(
     '--fsa',
     required=True,
-    help='Three-character Gatineau FSA, for example H3H.')
+    help='Three-character Canadian FSA, for example J8T.')
   parser.add_argument(
     '--cleanup-outputs',
     action='store_true',
@@ -1119,10 +1209,14 @@ def _build_parser():
   return parser
 
 
-if __name__ == '__main__':
+def main(argv=None):
   configure_logging()
   parser = _build_parser()
-  args = parser.parse_args()
+  args = parser.parse_args(argv)
+  try:
+    args.city_name = normalize_city_name(args.city_name)
+  except ValueError as exc:
+    parser.error(str(exc))
   if args.keep_output and not args.cleanup_outputs:
     parser.error('--keep-output requires --cleanup-outputs.')
   if args.cleanup_outputs:
@@ -1136,10 +1230,16 @@ if __name__ == '__main__':
           'Cleanup-enabled direct workflow execution requires the '
           'quebec_gisoo package to be installed.') from exc
     GISCitiesApplicationService.run_component(
-      component_name='gatineau_fsa_gisoo',
+      component_name='quebec_nrcan_fsa_gisoo',
+      city_name=args.city_name,
       mode='independent',
       fsa=args.fsa,
       cleanup_outputs=True,
       keep_outputs=args.keep_output)
   else:
-    run_workflow(args.fsa)
+    run_workflow(args.fsa, city_name=args.city_name)
+  return 0
+
+
+if __name__ == '__main__':
+  sys.exit(main())

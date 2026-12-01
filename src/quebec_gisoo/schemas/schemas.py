@@ -12,9 +12,39 @@ from marshmallow import Schema, ValidationError, fields, validate, \
     validates_schema
 
 from ..application import GisComponentRunMode
+from ..cities import SUPPORTED_CITIES, normalize_city_name
 
 
-class GISComponentRunRequestSchema(Schema):
+class _CityNameField(fields.String):
+    """Normalize supplied cities through the shared project registry."""
+
+    def _deserialize(self, value, attr, data, **kwargs):
+        try:
+            return normalize_city_name(value)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(str(exc)) from exc
+
+
+class _CitySchema(Schema):
+    """Optional city context shared by requests and response envelopes."""
+
+    city_name = _CityNameField(
+        allow_none=True,
+        load_default=None,
+        dump_default=None,
+        validate=validate.OneOf(SUPPORTED_CITIES),
+        metadata={
+            'description': (
+                'City identifier. Required in requests for '
+                'quebec_nrcan_fsa_gisoo; omit or use null for components '
+                'without city selection. Surrounding whitespace and letter '
+                'case are normalized on input.'),
+            'example': 'gatineau',
+        },
+    )
+
+
+class GISComponentRunRequestSchema(_CitySchema):
     """Schema for triggering a GIS component run."""
 
     mode = fields.String(
@@ -43,7 +73,7 @@ class GISComponentRunRequestSchema(Schema):
     )
 
 
-class GISComponentRunResultSchema(Schema):
+class GISComponentRunResultSchema(_CitySchema):
     """Schema for a GIS component run result."""
 
     component_name = fields.String(required=True)
@@ -54,7 +84,7 @@ class GISComponentRunResultSchema(Schema):
     cleaned_output_paths = fields.List(fields.String(), required=True)
 
 
-class FsaBatchRunRequestSchema(Schema):
+class FsaBatchRunRequestSchema(_CitySchema):
     """Schema for submitting an asynchronous FSA batch run."""
 
     mode = fields.String(
@@ -98,7 +128,7 @@ class FsaBatchRunRequestSchema(Schema):
                 'keep_outputs requires cleanup_outputs=true.')
 
 
-class FsaBatchItemResultSchema(Schema):
+class FsaBatchItemResultSchema(_CitySchema):
     """Schema for one completed FSA item in a batch job."""
 
     fsa = fields.String(required=True)
@@ -110,7 +140,7 @@ class FsaBatchItemResultSchema(Schema):
     elapsed_seconds = fields.Float(required=True)
 
 
-class FsaBatchJobSchema(Schema):
+class FsaBatchJobSchema(_CitySchema):
     """Schema for asynchronous FSA batch job status and progress."""
 
     batch_id = fields.String(required=True)

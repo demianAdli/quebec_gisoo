@@ -47,6 +47,7 @@ blp = Blueprint(
 def _result_to_response(result):
     return {
         'component_name': result.component_name,
+        'city_name': result.city_name,
         'mode': result.mode.value,
         'fsa': result.fsa,
         'workflow_output_path': result.workflow_output_path,
@@ -56,7 +57,7 @@ def _result_to_response(result):
 
 
 @contextmanager
-def _fsa_output_lock(component_name, fsa):
+def _fsa_output_lock(component_name, fsa, *, city_name=None):
     if fsa is None:
         yield
         return
@@ -66,12 +67,13 @@ def _fsa_output_lock(component_name, fsa):
     if not store.acquire_fsa_locks(
             owner_id,
             component_name,
-            (normalized_fsa,)):
+            (normalized_fsa,),
+            city_name=city_name):
         abort(
             409,
             message=(
                 f'GIS city component output is already being processed: '
-                f'{component_name} {normalized_fsa}'))
+                f'{component_name} City={city_name} FSA={normalized_fsa}'))
     try:
         yield
     finally:
@@ -80,6 +82,7 @@ def _fsa_output_lock(component_name, fsa):
 
 def _run_gis_component(component_name, request_data):
     mode = request_data.get('mode')
+    city_name = request_data.get('city_name')
     fsa = request_data.get('fsa')
     drop_null_fields = request_data.get('drop_null_fields')
     cleanup_outputs = request_data.get('cleanup_outputs', False)
@@ -88,6 +91,7 @@ def _run_gis_component(component_name, request_data):
         'gis_component_run_received',
         extra={
             'component_name': component_name,
+            'city_name': city_name,
             'mode': mode,
             'fsa': fsa,
             'drop_null_fields': drop_null_fields,
@@ -97,7 +101,15 @@ def _run_gis_component(component_name, request_data):
     )
 
     try:
-        with _fsa_output_lock(component_name, fsa):
+        component_name = GISCitiesApplicationService._normalize_component_name(
+            component_name)
+        GISCitiesApplicationService._validate_component_city_name(
+            component_name=component_name,
+            mode=GISCitiesApplicationService._normalize_mode(mode),
+            cleanup_outputs=cleanup_outputs,
+            city_name=city_name)
+        city_kwargs = {'city_name': city_name} if city_name is not None else {}
+        with _fsa_output_lock(component_name, fsa, city_name=city_name):
             result = GISCitiesApplicationService.run_component(
                 component_name=component_name,
                 mode=mode,
@@ -105,6 +117,7 @@ def _run_gis_component(component_name, request_data):
                 non_null_required_fields=drop_null_fields,
                 cleanup_outputs=cleanup_outputs,
                 keep_outputs=keep_outputs,
+                **city_kwargs,
             )
     except HTTPException:
         raise
@@ -113,6 +126,7 @@ def _run_gis_component(component_name, request_data):
             'gis_component_run_not_found',
             extra={
                 'component_name': component_name,
+                'city_name': city_name,
                 'mode': mode,
                 'fsa': fsa,
                 'error': str(exc),
@@ -124,6 +138,7 @@ def _run_gis_component(component_name, request_data):
             'gis_component_run_contract_invalid',
             extra={
                 'component_name': component_name,
+                'city_name': city_name,
                 'mode': mode,
                 'fsa': fsa,
                 'error': str(exc),
@@ -135,6 +150,7 @@ def _run_gis_component(component_name, request_data):
             'gis_component_run_bad_request',
             extra={
                 'component_name': component_name,
+                'city_name': city_name,
                 'mode': mode,
                 'fsa': fsa,
                 'error': str(exc),
@@ -146,6 +162,7 @@ def _run_gis_component(component_name, request_data):
             'gis_component_run_failed',
             extra={
                 'component_name': component_name,
+                'city_name': city_name,
                 'mode': mode,
                 'fsa': fsa,
             },
@@ -160,6 +177,7 @@ def _run_gis_component(component_name, request_data):
             'gis_component_run_unhandled_exception',
             extra={
                 'component_name': component_name,
+                'city_name': city_name,
                 'mode': mode,
                 'fsa': fsa,
             },
@@ -175,6 +193,7 @@ def _run_gis_component(component_name, request_data):
         'gis_component_run_succeeded',
         extra={
             'component_name': result.component_name,
+            'city_name': result.city_name,
             'mode': result.mode.value,
             'fsa': result.fsa,
             'workflow_output_path': result.workflow_output_path,
@@ -197,11 +216,13 @@ class GISComponentRuns(MethodView):
 
 def _submit_fsa_batch(component_name, request_data):
     mode = request_data['mode']
+    city_name = request_data.get('city_name')
     all_fsas = request_data['all_fsas']
     requested_fsas = request_data.get('fsas')
     try:
         runner = FsaBatchRunner(
             component_name=component_name,
+            city_name=city_name,
             mode=mode,
             max_workers=request_data['max_workers'],
             non_null_required_fields=request_data.get('drop_null_fields'),
@@ -219,6 +240,7 @@ def _submit_fsa_batch(component_name, request_data):
 
     job = get_batch_job_store().create_job(
         component_name=runner.component_name,
+        city_name=runner.city_name,
         mode=runner.mode,
         requested_fsas=requested_fsas,
         all_fsas=all_fsas,
@@ -231,6 +253,7 @@ def _submit_fsa_batch(component_name, request_data):
         extra={
             'batch_id': job.batch_id,
             'component_name': job.component_name,
+            'city_name': job.city_name,
             'all_fsas': job.all_fsas,
             'max_workers': job.max_workers,
         })

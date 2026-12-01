@@ -19,6 +19,7 @@ from typing import Callable, Iterable
 
 from sabu_chassis.logging import get_logger
 
+from ..cities import normalize_city_name
 from .quebec_gisoo import (
     GisComponentContractError,
     GisComponentRunMode,
@@ -43,6 +44,7 @@ class FsaBatchItemResult:
     error: str | None = None
     elapsed_seconds: float = 0.0
     cleaned_output_paths: tuple[str, ...] = ()
+    city_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,7 @@ class FsaBatchRunResult:
     mode: str
     max_workers: int
     results: tuple[FsaBatchItemResult, ...]
+    city_name: str | None = None
 
     @property
     def fsas(self):
@@ -123,13 +126,16 @@ def normalize_fsas(fsas):
     return tuple(normalized_fsas)
 
 
-def _ensure_fsa_component(component_name):
-    """Validate that a component workflow declares an FSA parameter."""
+def _ensure_fsa_component(
+        component_name, city_name=None,
+        mode=GisComponentRunMode.STANDARDIZE, cleanup_outputs=False):
+    """Validate city support and that a workflow declares an FSA parameter."""
     GISCitiesApplicationService._normalize_component_name(component_name)
-    GISCitiesApplicationService._ensure_component_callable(
+    GISCitiesApplicationService._validate_component_city_name(
         component_name=component_name,
-        module_name='workflow',
-        callable_name='run_workflow')
+        mode=GISCitiesApplicationService._normalize_mode(mode),
+        cleanup_outputs=cleanup_outputs,
+        city_name=city_name)
     workflow_runner = GISCitiesApplicationService._import_component_callable(
         component_name=component_name,
         module_name='workflow',
@@ -141,7 +147,7 @@ def _ensure_fsa_component(component_name):
             'workflow.run_workflow must accept an fsa parameter.')
 
 
-def _load_fsa_discovery_config(component_name):
+def _load_fsa_discovery_config(component_name, city_name=None):
     module_path = (
         f'{GISCitiesApplicationService._PACKAGE_NAME}.'
         f'{component_name}.workflow_config')
@@ -153,6 +159,14 @@ def _load_fsa_discovery_config(component_name):
                 f'GIS city component {component_name} is missing '
                 'workflow_config.py required for FSA discovery.') from exc
         raise
+
+    config_factory = getattr(workflow_config, 'get_city_config', None)
+    if callable(config_factory):
+        workflow_config = config_factory(city_name=city_name)
+    elif city_name is not None:
+        raise GisComponentContractError(
+            f'GIS city component {component_name} workflow_config must define '
+            'get_city_config(city_name) for city-specific FSA discovery.')
 
     missing_fields = [
         field_name
@@ -182,10 +196,29 @@ def _load_fsa_discovery_config(component_name):
     return workflow_config
 
 
-def discover_component_fsas(component_name):
+def discover_component_fsas(component_name, *, city_name=None):
     """Discover unique FSAs from a component's configured boundary layer."""
     normalized_component_name = _normalize_component_name(component_name)
-    workflow_config = _load_fsa_discovery_config(normalized_component_name)
+    normalized_city_name = (
+        normalize_city_name(city_name) if city_name is not None else None)
+    GISCitiesApplicationService._normalize_component_name(
+        normalized_component_name)
+    GISCitiesApplicationService._validate_component_city_name(
+        component_name=normalized_component_name,
+        mode=GisComponentRunMode.INDEPENDENT,
+        cleanup_outputs=False,
+        city_name=normalized_city_name)
+    workflow_config = _load_fsa_discovery_config(
+        normalized_component_name, city_name=normalized_city_name)
+    context = f'{normalized_component_name} City={normalized_city_name}'
+    layer_prefix = normalized_component_name
+    if normalized_city_name is not None:
+        layer_prefix += f'_{normalized_city_name}'
+    logger.info(
+        'Discovering FSAs. Component=%s City=%s Input=%s',
+        normalized_component_name,
+        normalized_city_name,
+        workflow_config.input_paths['fsa'])
 
     from citygisoo.scrub_layer_class import ScrubLayer
 
@@ -193,11 +226,11 @@ def discover_component_fsas(component_name):
         fsa_layer = ScrubLayer(
             workflow_config.qgis_path,
             workflow_config.input_paths['fsa'],
-            f'{normalized_component_name}_fsa_boundaries')
+            f'{layer_prefix}_fsa_boundaries')
     except Exception as exc:
         raise ValueError(
             f'Unable to load the configured FSA layer for GIS city component '
-            f'{normalized_component_name}: {exc}') from exc
+            f'{context}: {exc}') from exc
 
     discovered_fsas = set()
     try:
@@ -211,26 +244,26 @@ def discover_component_fsas(component_name):
     except (KeyError, LookupError) as exc:
         raise GisComponentContractError(
             f'Configured FSA field {workflow_config.fsa_field_name!r} was not '
-            f'found for GIS city component {normalized_component_name}.') \
+            f'found for GIS city component {context}.') \
             from exc
 
     if not discovered_fsas:
         raise ValueError(
             f'No FSA values were found in the configured layer for GIS city '
-            f'component {normalized_component_name}.')
+            f'component {context}.')
     return tuple(sorted(discovered_fsas))
 
 
-def _configure_fsa_worker_logging(component_name, fsa):
+def _configure_fsa_worker_logging(component_name, fsa, city_name=None):
     from ..logging_setup import configure_service_logging
 
     service_name = f'quebec_gisoo-{component_name}-{fsa.lower()}'
+    log_directory = os.path.join('logs', 'fsa', component_name)
+    if city_name is not None:
+        service_name = f'quebec_gisoo-{component_name}-{city_name}-{fsa.lower()}'
+        log_directory = os.path.join(log_directory, city_name)
     os.environ['LOG_SERVICE'] = service_name
-    os.environ['LOG_FILE_NAME'] = os.path.join(
-        'logs',
-        'fsa',
-        component_name,
-        f'{fsa}.log')
+    os.environ['LOG_FILE_NAME'] = os.path.join(log_directory, f'{fsa}.log')
     configure_service_logging(service_name)
 
 
@@ -242,17 +275,22 @@ def run_one_fsa(
         configure_worker_logging=False,
         component_runner=None,
         cleanup_outputs=False,
-        keep_outputs=None):
+        keep_outputs=None,
+        *,
+        city_name=None):
     """Run one FSA for a component and return a batch result item."""
     normalized_component_name = _normalize_component_name(component_name)
     normalized_fsa = _normalize_fsa(fsa)
     normalized_mode = _mode_value(mode)
+    normalized_city_name = (
+        normalize_city_name(city_name) if city_name is not None else None)
     run_t0 = perf_counter()
 
     if configure_worker_logging:
         _configure_fsa_worker_logging(
             normalized_component_name,
-            normalized_fsa)
+            normalized_fsa,
+            city_name=normalized_city_name)
 
     runner = component_runner or GISCitiesApplicationService.run_component
     try:
@@ -261,6 +299,8 @@ def run_one_fsa(
             mode=normalized_mode,
             fsa=normalized_fsa,
             non_null_required_fields=non_null_required_fields)
+        if normalized_city_name is not None:
+            runner_kwargs['city_name'] = normalized_city_name
         if cleanup_outputs or keep_outputs is not None:
             runner_kwargs.update(
                 cleanup_outputs=cleanup_outputs,
@@ -268,15 +308,17 @@ def run_one_fsa(
         result = runner(**runner_kwargs)
     except Exception as exc:
         logger.exception(
-            'FSA batch item failed. Component=%s FSA=%s Mode=%s',
+            'FSA batch item failed. Component=%s City=%s FSA=%s Mode=%s',
             normalized_component_name,
+            normalized_city_name,
             normalized_fsa,
             normalized_mode)
         return FsaBatchItemResult(
             fsa=normalized_fsa,
             succeeded=False,
             error=f'{type(exc).__name__}: {exc}',
-            elapsed_seconds=perf_counter() - run_t0)
+            elapsed_seconds=perf_counter() - run_t0,
+            city_name=normalized_city_name)
 
     return FsaBatchItemResult(
         fsa=normalized_fsa,
@@ -290,7 +332,8 @@ def run_one_fsa(
             result,
             'cleaned_output_paths',
             ()) or ()),
-        elapsed_seconds=perf_counter() - run_t0)
+        elapsed_seconds=perf_counter() - run_t0,
+        city_name=normalized_city_name)
 
 
 def _run_fsa_batch_sequential(
@@ -302,7 +345,8 @@ def _run_fsa_batch_sequential(
         keep_outputs,
         configure_worker_logging,
         component_runner,
-        result_callback):
+        result_callback,
+        city_name=None):
     results = []
     for fsa in fsas:
         result = run_one_fsa(
@@ -313,7 +357,8 @@ def _run_fsa_batch_sequential(
             cleanup_outputs=cleanup_outputs,
             keep_outputs=keep_outputs,
             configure_worker_logging=configure_worker_logging,
-            component_runner=component_runner)
+            component_runner=component_runner,
+            city_name=city_name)
         results.append(result)
         if result_callback is not None:
             result_callback(result)
@@ -328,7 +373,8 @@ def _run_fsa_batch_parallel(
         cleanup_outputs,
         keep_outputs,
         max_workers,
-        result_callback):
+        result_callback,
+        city_name=None):
     results_by_fsa = {}
     spawn_context = multiprocessing.get_context('spawn')
     with ProcessPoolExecutor(
@@ -343,7 +389,8 @@ def _run_fsa_batch_parallel(
                 non_null_required_fields=non_null_required_fields,
                 configure_worker_logging=True,
                 cleanup_outputs=cleanup_outputs,
-                keep_outputs=keep_outputs): fsa
+                keep_outputs=keep_outputs,
+                city_name=city_name): fsa
             for fsa in fsas
         }
 
@@ -353,14 +400,16 @@ def _run_fsa_batch_parallel(
                 results_by_fsa[fsa] = future.result()
             except Exception as exc:
                 logger.exception(
-                    'FSA worker process failed. Component=%s FSA=%s Mode=%s',
+                    'FSA worker process failed. Component=%s City=%s FSA=%s Mode=%s',
                     component_name,
+                    city_name,
                     fsa,
                     mode)
                 results_by_fsa[fsa] = FsaBatchItemResult(
                     fsa=fsa,
                     succeeded=False,
-                    error=f'{type(exc).__name__}: {exc}')
+                    error=f'{type(exc).__name__}: {exc}',
+                    city_name=city_name)
             if result_callback is not None:
                 result_callback(results_by_fsa[fsa])
 
@@ -381,11 +430,15 @@ class FsaBatchRunner:
     cleanup_outputs: bool = False
     keep_outputs: Iterable[str] | None = None
     result_callback: Callable[[FsaBatchItemResult], None] | None = None
+    city_name: str | None = None
 
     def __post_init__(self):
         normalized_component_name = _normalize_component_name(
             self.component_name)
         normalized_mode = _mode_value(self.mode)
+        normalized_city_name = (
+            normalize_city_name(self.city_name)
+            if self.city_name is not None else None)
         if not isinstance(self.max_workers, int):
             raise TypeError('max_workers must be an integer.')
         if self.max_workers < 1:
@@ -413,16 +466,22 @@ class FsaBatchRunner:
             raise TypeError('result_callback must be callable or None.')
         object.__setattr__(self, 'component_name', normalized_component_name)
         object.__setattr__(self, 'mode', normalized_mode)
+        object.__setattr__(self, 'city_name', normalized_city_name)
         object.__setattr__(self, 'keep_outputs', normalized_keep_outputs)
 
     def discover_fsas(self):
         if self.fsa_provider is not None:
             return normalize_fsas(self.fsa_provider())
-        return discover_component_fsas(self.component_name)
+        return discover_component_fsas(
+            self.component_name, city_name=self.city_name)
 
     def validate_component(self):
-        """Validate the selected component's FSA workflow capability."""
-        _ensure_fsa_component(self.component_name)
+        """Validate FSA capability and city support for all selected stages."""
+        _ensure_fsa_component(
+            self.component_name,
+            city_name=self.city_name,
+            mode=self.mode,
+            cleanup_outputs=self.cleanup_outputs)
 
     def resolve_fsas(self, fsas=None):
         if fsas is None:
@@ -438,7 +497,8 @@ class FsaBatchRunner:
             cleanup_outputs=self.cleanup_outputs,
             keep_outputs=self.keep_outputs,
             configure_worker_logging=self.configure_worker_logging,
-            component_runner=self.component_runner)
+            component_runner=self.component_runner,
+            city_name=self.city_name)
 
     def run_fsas(self, fsas):
         return self.run(fsas=fsas)
@@ -449,10 +509,20 @@ class FsaBatchRunner:
     def run(self, fsas=None):
         if self.component_runner is None:
             self.validate_component()
+        else:
+            GISCitiesApplicationService._validate_callable_city_name(
+                component_name=self.component_name,
+                callable_label='component_runner',
+                city_name=self.city_name,
+                supports_city=GISCitiesApplicationService._callable_accepts_parameter(
+                    self.component_runner, 'city_name'),
+                requires_city=GISCitiesApplicationService._callable_requires_parameter(
+                    self.component_runner, 'city_name'))
         selected_fsas = self.resolve_fsas(fsas)
         logger.info(
-            'Starting FSA batch. Component=%s Count=%s Mode=%s MaxWorkers=%s',
+            'Starting FSA batch. Component=%s City=%s Count=%s Mode=%s MaxWorkers=%s',
             self.component_name,
+            self.city_name,
             len(selected_fsas),
             self.mode,
             self.max_workers)
@@ -468,7 +538,8 @@ class FsaBatchRunner:
                 self.keep_outputs,
                 self.configure_worker_logging,
                 self.component_runner,
-                self.result_callback)
+                self.result_callback,
+                city_name=self.city_name)
         else:
             results = _run_fsa_batch_parallel(
                 self.component_name,
@@ -478,17 +549,20 @@ class FsaBatchRunner:
                 self.cleanup_outputs,
                 self.keep_outputs,
                 self.max_workers,
-                self.result_callback)
+                self.result_callback,
+                city_name=self.city_name)
 
         batch_result = FsaBatchRunResult(
             component_name=self.component_name,
             mode=self.mode,
             max_workers=self.max_workers,
-            results=results)
+            results=results,
+            city_name=self.city_name)
         logger.info(
-            'Completed FSA batch. Component=%s Count=%s Succeeded=%s '
+            'Completed FSA batch. Component=%s City=%s Count=%s Succeeded=%s '
             'Failed=%s Mode=%s MaxWorkers=%s Elapsed=%.3fs',
             self.component_name,
+            self.city_name,
             len(selected_fsas),
             batch_result.succeeded_count,
             batch_result.failed_count,
@@ -509,7 +583,9 @@ def run_fsa_batch(
         configure_worker_logging=False,
         cleanup_outputs=False,
         keep_outputs=None,
-        result_callback=None):
+        result_callback=None,
+        *,
+        city_name=None):
     """Run an FSA-capable GIS city component for selected or all FSAs."""
     runner = FsaBatchRunner(
         component_name=component_name,
@@ -521,7 +597,8 @@ def run_fsa_batch(
         fsa_provider=fsa_provider,
         component_runner=component_runner,
         configure_worker_logging=configure_worker_logging,
-        result_callback=result_callback)
+        result_callback=result_callback,
+        city_name=city_name)
     return runner.run(fsas=fsas)
 
 

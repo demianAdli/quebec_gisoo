@@ -1,6 +1,6 @@
 """
 quebec_gisoo package
-Municipality: Gatineau FSA
+Municipalities: Gatineau, Trois-Rivieres and Saint-Jerome
 contract_adapter module
 Preparation of standardized building datasets.
 
@@ -12,23 +12,26 @@ www.demianadli.com
 
 import argparse
 import os
+import sys
 from time import perf_counter
 
 from citygisoo import BuildingContractAdapter
 from sabu_chassis.logging import configure_logging, get_logger
 
 try:
-    from . import workflow_config as paths
+    from ..cities import SUPPORTED_CITIES, normalize_city_name
+    from . import workflow_config
 except ImportError:
-    import workflow_config as paths
+    from quebec_gisoo.cities import SUPPORTED_CITIES, normalize_city_name
+    import workflow_config
 
 
 logger = get_logger(__name__)
 
-workflow_output_layer_name = 'gatineau_{fsa}_gisoo'
+workflow_output_layer_name = '{city_name}_{fsa}_gisoo'
 workflow_output_layer_suffix = '.gpkg'
 
-output_layer_name = 'gatineau_{fsa}_gisoo_standardized'
+output_layer_name = '{city_name}_{fsa}_gisoo_standardized'
 output_geojson_suffix = '.geojson'
 output_geopackage_suffix = '.gpkg'
 
@@ -63,15 +66,18 @@ required_fields = list(rename_fields.values())
 field_order = list(required_fields)
 
 
-def _build_adapter_paths(fsa):
-    output_paths_dir = paths.get_fsa_output_paths_dir(fsa)
+def _build_adapter_paths(config, fsa):
+    output_paths_dir = config.get_fsa_output_paths_dir(fsa)
     resolved_workflow_output_layer_name = workflow_output_layer_name.format(
+        city_name=config.city_name,
         fsa=fsa)
     workflow_output_layer_path = os.path.join(
         output_paths_dir,
         resolved_workflow_output_layer_name,
         resolved_workflow_output_layer_name + workflow_output_layer_suffix)
-    resolved_output_layer_name = output_layer_name.format(fsa=fsa)
+    resolved_output_layer_name = output_layer_name.format(
+        city_name=config.city_name,
+        fsa=fsa)
     output_layer_dir = os.path.join(
         output_paths_dir,
         resolved_output_layer_name)
@@ -89,26 +95,30 @@ def _build_adapter_paths(fsa):
     )
 
 
-def run_contract_adapter(fsa, non_null_required_fields=None):
-    """Run the Gatineau FSA building contract adaptation workflow."""
-    normalized_fsa = paths.normalize_fsa(fsa)
+def run_contract_adapter(fsa, non_null_required_fields=None, *, city_name):
+    """Run building contract adaptation for an explicit supported city."""
+    config = workflow_config.get_city_config(city_name)
+    city_display_name = config.city_name.replace('_', '-').title()
+    normalized_fsa = workflow_config.normalize_fsa(fsa)
     (
         workflow_output_layer_path,
         output_geojson_path,
         output_geopackage_path,
         resolved_output_layer_name,
-    ) = _build_adapter_paths(normalized_fsa)
+    ) = _build_adapter_paths(config, normalized_fsa)
     adapter_t0 = perf_counter()
     logger.info(
-        'Starting Gatineau FSA contract adapter. FSA=%s Input=%s Output=%s',
+        'Starting %s FSA contract adapter. FSA=%s Input=%s Output=%s',
+        city_display_name,
         normalized_fsa,
         workflow_output_layer_path,
         output_geojson_path)
 
     adapter = BuildingContractAdapter(
-        qgis_path=paths.qgis_path,
+        qgis_path=config.qgis_path,
         input_layer_path=workflow_output_layer_path,
         input_layer_name=workflow_output_layer_name.format(
+            city_name=config.city_name,
             fsa=normalized_fsa),
         output_geojson_path=output_geojson_path,
         field_rename_map=rename_fields,
@@ -118,33 +128,41 @@ def run_contract_adapter(fsa, non_null_required_fields=None):
         id_start_value=id_start_value,
         output_layer_name=resolved_output_layer_name,
         field_order=field_order,
-        output_geopackage_path=output_geopackage_path)
+        output_geopackage_path=output_geopackage_path,
+        field_fallback=('function', 'usage_function'))
 
     try:
         standardized_output_path = adapter.run()
     except Exception:
         logger.exception(
-            'Gatineau FSA contract adapter failed. FSA=%s',
+            '%s FSA contract adapter failed. FSA=%s',
+            city_display_name,
             normalized_fsa)
         raise
 
     logger.info(
-        'Completed Gatineau FSA contract adapter. FSA=%s Output=%s '
+        'Completed %s FSA contract adapter. FSA=%s Output=%s '
         'Elapsed=%.3fs',
+        city_display_name,
         normalized_fsa,
         standardized_output_path,
         perf_counter() - adapter_t0)
     return standardized_output_path
 
 
-if __name__ == '__main__':
-    configure_logging()
+def _build_parser():
     parser = argparse.ArgumentParser(
-        description='Run the Gatineau FSA contract adapter directly.')
+        description='Run the NRCAN FSA contract adapter directly.')
+    parser.add_argument(
+        '--city',
+        dest='city_name',
+        required=True,
+        metavar='CITY',
+        help='City identifier: ' + ', '.join(SUPPORTED_CITIES) + '.')
     parser.add_argument(
         '--fsa',
         required=True,
-        help='Three-character Gatineau FSA, for example H3H.')
+        help='Three-character Canadian FSA, for example J8T.')
     parser.add_argument(
         '--drop-null-fields',
         nargs='+',
@@ -155,7 +173,23 @@ if __name__ == '__main__':
             'Features with null or empty values in any listed field are '
             'deleted. By default, no features are deleted based on null '
             'attributes.'))
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv=None):
+    configure_logging()
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        args.city_name = normalize_city_name(args.city_name)
+    except ValueError as exc:
+        parser.error(str(exc))
     run_contract_adapter(
         args.fsa,
+        city_name=args.city_name,
         non_null_required_fields=args.drop_null_fields)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
