@@ -13,10 +13,12 @@ www.demianadli.com
 import argparse
 import os
 import sys
+from collections import Counter
 from contextlib import contextmanager
 from time import perf_counter
 
 from citygisoo import GeoPackageFeatureProcessor
+from citygisoo.geopackage_feature_processor import FieldSpec
 from citygisoo.scrub_layer_class import ScrubLayer
 from sabu_chassis.logging import configure_logging, get_logger
 
@@ -1013,6 +1015,48 @@ def run_workflow(fsa, *, city_name):
           2 if 40 <= feature['resolving_areas'] < 50 else 3,
           -float(feature['resolving_areas'])))
 
+    with _workflow_step('check unresolved nrcan footprint shortages by area group',
+                        normalized_fsa):
+      usage_roll_counts = Counter(
+        feature['group_id'] for feature in sorted_usage_roll_features)
+      nrcan_candidate_counts = Counter(
+        feature['group_id'] for feature in sorted_nrcan_features)
+      footprint_shortages = {}
+      for group_id, required_count in usage_roll_counts.items():
+        available_count = nrcan_candidate_counts[group_id]
+        shortage = required_count - available_count
+        if shortage > 0:
+          footprint_shortages[group_id] = shortage
+          logger.warning(
+            '%s %s unresolved NRCan footprint shortage for group %s. '
+            'Required=%d Available=%d Shortage=%d.',
+            city_display_name, normalized_fsa, group_id,
+            required_count, available_count, shortage)
+
+    synthetic_nrcan_features = []
+    if footprint_shortages:
+      with _workflow_step('fill unresolved nrcan footprint shortages by area group',
+                          normalized_fsa):
+        def is_eligible_nrcan_donor(feature):
+          return (processor.is_null_value(feature['subdivision_source_fid'])
+                  and 60 <= feature['resolving_areas'] <= 90)
+
+        eligible_donor_counts = Counter(
+          feature['group_id'] for feature in sorted_nrcan_features
+          if feature['group_id'] in footprint_shortages and is_eligible_nrcan_donor(feature))
+        synthetic_nrcan_features = nrcan_unresolved_candidates.translated_copies_by_group(
+          sorted_nrcan_features,
+          group_field='group_id',
+          copy_counts=footprint_shortages,
+          is_eligible=is_eligible_nrcan_donor)
+        sorted_nrcan_features.extend(synthetic_nrcan_features)
+        for group_id, shortage in footprint_shortages.items():
+          logger.info(
+            '%s %s filled NRCan footprint shortage for group %s. '
+            'Shortage=%d Eligible donors=%d Copies created=%d.',
+            city_display_name, normalized_fsa, group_id,
+            shortage, eligible_donor_counts[group_id], shortage)
+
     with _workflow_step('pair unresolved usage roll and nrcan features by area group',
                         normalized_fsa):
       matched_unresolved_features = processor.pair_features_by_group(
@@ -1050,6 +1094,31 @@ def run_workflow(fsa, *, city_name):
       usage_roll_nrcan_unresolved_resolved_cleaned.assign_field_expression(
         target_field='nrcan_bldgarea',
         expression='"nrcan_resolving_areas"')
+
+    with _workflow_step('assign nrcan footprint origin', normalized_fsa):
+      synthetic_feature_refs = {id(feature) for feature in synthetic_nrcan_features}
+      synthetic_usage_roll_ids = {
+        usage_roll_feature['usage_roll_id']
+        for usage_roll_feature, nrcan_feature in matched_unresolved_features
+        if id(nrcan_feature) in synthetic_feature_refs
+      }
+
+      def unresolved_footprint_origin(feature):
+        if feature['usage_roll_id'] in synthetic_usage_roll_ids:
+          return 'synthetic'
+        if processor.is_null_value(feature['nrcan_subdivision_source_fid']):
+          return 'original'
+        return 'subdivided'
+
+      footprint_origin_field = FieldSpec('footprint_origin', field_type=10, length=10)
+      processor.add_calculated_field(
+        usage_roll_nrcan_unresolved_resolved_cleaned,
+        footprint_origin_field,
+        unresolved_footprint_origin)
+      processor.add_calculated_field(
+        nrcan_usage_roll,
+        footprint_origin_field,
+        lambda feature: None if processor.is_null_value(feature['nrcan_in_id']) else 'original')
 
     with _workflow_step('remove unresolved resolution fields', normalized_fsa):
       usage_roll_nrcan_unresolved_resolved_cleaned.field_schema_manager.drop_fields(
