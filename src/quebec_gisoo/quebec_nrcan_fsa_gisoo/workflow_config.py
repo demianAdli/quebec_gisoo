@@ -22,6 +22,7 @@ except ImportError:
 _FSA_PATTERN = re.compile(r'^[A-Z][0-9][A-Z]$')
 _DEFAULT_DATA_ROOT = 'D:/GIS/quebec_gisoo/data'
 _DEFAULT_QGIS_PATH = 'C:/Program Files/QGIS 3.34.1/apps/qgis'
+STANDARDIZED_DEDUPLICATION_WORK = 'standardized_deduplication_work'
 
 _INPUT_PATH_TEMPLATES = {
   'roll': ('role_2025_unit_eval_et_address', 'roll_{city_name}.gpkg'),
@@ -164,6 +165,7 @@ _OUTPUT_PATH_TEMPLATES = {
   'usage_roll_all_only': '',
   'nrcan_usage_roll': '',
   'nrcan_usage_roll_merged': '',
+  STANDARDIZED_DEDUPLICATION_WORK: '',
   '{city_name}_{fsa}_gisoo': '',
   '{city_name}_{fsa}_gisoo_standardized': '',
 }

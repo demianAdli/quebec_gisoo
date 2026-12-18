@@ -201,7 +201,8 @@ class GISCitiesApplicationService:
 
         standardize:
             Run workflow.run_workflow(), then
-            contract_adapter.run_contract_adapter().
+            contract_adapter.run_contract_adapter(), followed by the optional
+            workflow.run_post_standardization() hook.
 
         city_name is optional for existing components and required when a
         selected component callable declares it as a required parameter.
@@ -273,6 +274,21 @@ class GISCitiesApplicationService:
                         'non_null_required_fields':
                             normalized_non_null_required_fields,
                     })
+                post_standardization_runner = cls._import_component_callable(
+                    component_name=normalized_component_name,
+                    module_name='workflow',
+                    callable_name='run_post_standardization',
+                    optional=True)
+                if post_standardization_runner is not None:
+                    cls._run_component_callable(
+                        runner=post_standardization_runner,
+                        component_name=normalized_component_name,
+                        callable_label='workflow.run_post_standardization',
+                        fsa=normalized_fsa,
+                        city_name=normalized_city_name,
+                        optional_kwargs={
+                            'standardized_output_path': standardized_output_path,
+                        })
 
             cleaned_output_paths = ()
 
@@ -725,7 +741,9 @@ class GISCitiesApplicationService:
             cls,
             component_name,
             module_name,
-            callable_name):
+            callable_name,
+            *,
+            optional=False):
         module_path = f'{cls._PACKAGE_NAME}.{component_name}.{module_name}'
         try:
             module = importlib.import_module(module_path)
@@ -736,8 +754,13 @@ class GISCitiesApplicationService:
                     f'{module_name}.py.') from exc
             raise
 
-        runner = getattr(module, callable_name, None)
-        if runner is None or not callable(runner):
+        try:
+            runner = getattr(module, callable_name)
+        except AttributeError:
+            if optional:
+                return None
+            runner = None
+        if not callable(runner):
             raise GisComponentContractError(
                 f'GIS city component {component_name}.{module_name} must '
                 f'define callable {callable_name}().')

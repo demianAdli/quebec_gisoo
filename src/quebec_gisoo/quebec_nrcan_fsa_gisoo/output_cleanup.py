@@ -117,6 +117,11 @@ def _release_qgis_output_layers(output_root):
   # ScrubLayer wrappers may participate in reference cycles. Collect after
   # removing project ownership so OGR providers close their file handles.
   gc.collect()
+  if layer_ids_to_remove:
+    # Headless workers have no Qt event loop to finish deferred provider
+    # destruction before Windows replaces the staged GeoPackage.
+    from qgis.PyQt.QtCore import QCoreApplication, QEvent
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
   return len(layer_ids_to_remove)
 
 

@@ -40,29 +40,98 @@ id_start_value = 100000
 
 rename_fields = {
     'citygisoo_id': 'citygisoo_id',
+    'ur_r_ueid_provinc': 'roll_provincial_id',
     'processing_tool': 'processing_tool',
     'processed_by': 'processed_by',
     'FSA': 'FSA',
     'citygisoo_area': 'citygisoo_area',
     '_max': 'height',
     'ur_r_uerl0105a': 'function',
+    'ur_r_uerl0306a': 'floor_num',
+    'ur_r_uerl0302a': 'roll_area',
     'ur_r_uerl0307a': 'year_of_construction',
+    'ur_r_uerl0307b': 'year_of_construction_estimate',
+    'ur_r_uerl0308a': 'main_floor_area',
+    'ur_r_uerl0309a': 'building_type',
     'ur_r_uerl0310a': 'construction_type',
+    'ur_r_uerl0311a': 'dwelling_num',
     'ur_r_ad_addr_all': 'address',
     'ur_r_ad_addr_count': 'address_count',
-    'ur_r_ueid_provinc': 'roll_provincial_id',
+    'ur_ro_ueid_provinc': 'roll_provincial_id_2',
+    'ur_ro_uerl0105a': 'function_2',
+    'ur_ro_uerl0306a': 'floor_num_2',
+    'ur_ro_uerl0302a': 'roll_area_2',
+    'ur_ro_uerl0307a': 'year_of_construction_2',
+    'ur_ro_uerl0307b': 'year_of_construction_estimate_2',
+    'ur_ro_uerl0308a': 'main_floor_area_2',
+    'ur_ro_uerl0309a': 'building_type_2',
+    'ur_ro_uerl0310a': 'construction_type_2',
+    'ur_ro_uerl0311a': 'dwelling_num_2',
+    'ur_ro_ad_addr_all': 'address_2',
+    'ur_ro_ad_addr_count': 'address_count_2',
+    'r_ueid_provinc': 'roll_provincial_id_3',
+    'r_uerl0105a': 'function_3',
+    'r_uerl0306a': 'floor_num_3',
+    'r_uerl0302a': 'roll_area_3',
+    'r_uerl0307a': 'year_of_construction_3',
+    'r_uerl0307b': 'year_of_construction_estimate_3',
+    'r_uerl0308a': 'main_floor_area_3',
+    'r_uerl0309a': 'building_type_3',
+    'r_uerl0310a': 'construction_type_3',
+    'r_uerl0311a': 'dwelling_num_3',
+    'r_ad_addr_all': 'address_3',
+    'r_ad_addr_count': 'address_count_3',
     'ur_g_id_provi': 'usage_provincial_id',
     'bldgarea': 'nrcan_building_area',
-    'ur_r_uerl0302a': 'roll_area',
     'ur_g_sup_tota': 'usage_area',
-    'ur_r_uerl0308a': 'main_floor_area',
-    'ur_r_uerl0306a': 'floor_num',
-    'ur_r_uerl0311a': 'unit_num',
     'ur_g_utilisat': 'usage_function',
-    '_mean': 'mean_height',
+    'nrcan_id': 'nrcan_id',
 }
 
-required_fields = list(rename_fields.values())
+field_fallbacks = {
+    field_name: (f'{field_name}_3', f'{field_name}_2')
+    for field_name in (
+        'roll_provincial_id',
+        'function',
+        'floor_num',
+        'roll_area',
+        'year_of_construction',
+        'year_of_construction_estimate',
+        'main_floor_area',
+        'building_type',
+        'construction_type',
+        'dwelling_num',
+        'address',
+        'address_count',
+    )
+}
+field_fallbacks['function'] += ('usage_function',)
+
+required_fields = [
+    'citygisoo_id',
+    'roll_provincial_id',
+    'processing_tool',
+    'processed_by',
+    'FSA',
+    'citygisoo_area',
+    'height',
+    'function',
+    'floor_num',
+    'roll_area',
+    'year_of_construction',
+    'year_of_construction_estimate',
+    'main_floor_area',
+    'building_type',
+    'construction_type',
+    'dwelling_num',
+    'address',
+    'address_count',
+    'usage_provincial_id',
+    'nrcan_building_area',
+    'usage_area',
+    'usage_function',
+    'nrcan_id',
+]
 field_order = list(required_fields)
 
 
@@ -129,7 +198,7 @@ def run_contract_adapter(fsa, non_null_required_fields=None, *, city_name):
         output_layer_name=resolved_output_layer_name,
         field_order=field_order,
         output_geopackage_path=output_geopackage_path,
-        field_fallback=('function', 'usage_function'))
+        field_fallbacks=field_fallbacks)
 
     try:
         standardized_output_path = adapter.run()

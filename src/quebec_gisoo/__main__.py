@@ -34,13 +34,18 @@ def _build_parser():
         required=True,
         help=(
             'Component package name, for example quebec_nrcan_fsa_gisoo.'))
-    parser.add_argument(
+    city_selection = parser.add_mutually_exclusive_group()
+    city_selection.add_argument(
         '--city',
         dest='city_name',
         metavar='CITY',
         help=(
             'City identifier: ' + ', '.join(SUPPORTED_CITIES) + '. '
-            'Required for multi-city components.'))
+            'Select a city for multi-city components.'))
+    city_selection.add_argument(
+        '--all-cities',
+        action='store_true',
+        help='Run every supported city in sequence. Requires --all-fsas.')
     parser.add_argument(
         '--mode',
         default=GisComponentRunMode.STANDARDIZE.value,
@@ -98,10 +103,47 @@ def _build_parser():
     return parser
 
 
+def _run_fsa_batches(args, city_names):
+    exit_code = 0
+    for city_name in city_names:
+        try:
+            result = run_fsa_batch(
+                component_name=args.component,
+                fsas=None if args.all_fsas else args.fsas,
+                mode=args.mode,
+                max_workers=args.max_workers,
+                non_null_required_fields=args.drop_null_fields,
+                cleanup_outputs=args.cleanup_outputs,
+                keep_outputs=args.keep_output,
+                city_name=city_name)
+        except Exception as exc:
+            logger.error(
+                'Direct FSA batch failed. Component=%s City=%s Mode=%s Error=%s',
+                args.component, city_name, args.mode, exc)
+            exit_code = 1
+            continue
+
+        print(f'Component: {result.component_name}')
+        if result.city_name is not None:
+            print(f'City: {result.city_name}')
+        print(f'Mode: {result.mode}')
+        print(f'FSAs: {len(result.results)}')
+        print(f'Succeeded: {result.succeeded_count}')
+        print(f'Failed: {result.failed_count}')
+        for item in result.results:
+            if not item.succeeded:
+                print(f'{item.fsa}: {item.error}')
+        if not result.succeeded:
+            exit_code = 1
+    return exit_code
+
+
 def main(argv=None):
     configure_service_logging('quebec_gisoo-direct')
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.all_cities and not args.all_fsas:
+        parser.error('--all-cities requires --all-fsas.')
     is_batch = args.all_fsas or args.fsas is not None
     if not is_batch and args.max_workers != 1:
         parser.error('--max-workers requires --fsas or --all-fsas.')
@@ -112,35 +154,29 @@ def main(argv=None):
                 args.city_name = normalize_city_name(args.city_name)
             args.component = GISCitiesApplicationService._normalize_component_name(
                 args.component)
-            GISCitiesApplicationService._validate_component_city_name(
-                component_name=args.component,
-                mode=GisComponentRunMode(args.mode),
-                cleanup_outputs=args.cleanup_outputs,
-                city_name=args.city_name)
+            city_names = (
+                SUPPORTED_CITIES if args.all_cities else (args.city_name,))
+            for city_name in city_names:
+                GISCitiesApplicationService._validate_component_city_name(
+                    component_name=args.component,
+                    mode=GisComponentRunMode(args.mode),
+                    cleanup_outputs=args.cleanup_outputs,
+                    city_name=city_name)
         except (TypeError, ValueError) as exc:
             parser.error(str(exc))
-        city_kwargs = (
-            {'city_name': args.city_name} if args.city_name is not None else {})
         with qgis_session():
             if is_batch:
-                result = run_fsa_batch(
-                    component_name=args.component,
-                    fsas=None if args.all_fsas else args.fsas,
-                    mode=args.mode,
-                    max_workers=args.max_workers,
-                    non_null_required_fields=args.drop_null_fields,
-                    cleanup_outputs=args.cleanup_outputs,
-                    keep_outputs=args.keep_output,
-                    **city_kwargs)
-            else:
-                result = GISCitiesApplicationService.run_component(
-                    component_name=args.component,
-                    mode=args.mode,
-                    fsa=args.fsa,
-                    non_null_required_fields=args.drop_null_fields,
-                    cleanup_outputs=args.cleanup_outputs,
-                    keep_outputs=args.keep_output,
-                    **city_kwargs)
+                return _run_fsa_batches(args, city_names)
+            city_kwargs = (
+                {'city_name': args.city_name} if args.city_name is not None else {})
+            result = GISCitiesApplicationService.run_component(
+                component_name=args.component,
+                mode=args.mode,
+                fsa=args.fsa,
+                non_null_required_fields=args.drop_null_fields,
+                cleanup_outputs=args.cleanup_outputs,
+                keep_outputs=args.keep_output,
+                **city_kwargs)
     except Exception as exc:
         logger.error(
             'Direct quebec_gisoo execution failed. Component=%s City=%s Mode=%s '
@@ -155,15 +191,7 @@ def main(argv=None):
     print(f'Component: {result.component_name}')
     if result.city_name is not None:
         print(f'City: {result.city_name}')
-    print(f'Mode: {result.mode if is_batch else result.mode.value}')
-    if is_batch:
-        print(f'FSAs: {len(result.results)}')
-        print(f'Succeeded: {result.succeeded_count}')
-        print(f'Failed: {result.failed_count}')
-        for item in result.results:
-            if not item.succeeded:
-                print(f'{item.fsa}: {item.error}')
-        return 0 if result.succeeded else 1
+    print(f'Mode: {result.mode.value}')
     if result.fsa is not None:
         print(f'FSA: {result.fsa}')
     print(f'Workflow output: {result.workflow_output_path}')

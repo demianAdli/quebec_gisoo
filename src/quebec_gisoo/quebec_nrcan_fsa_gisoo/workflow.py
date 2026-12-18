@@ -11,10 +11,16 @@ www.demianadli.com
 """
 
 import argparse
+import json
 import os
+import shutil
+import sqlite3
 import sys
-from collections import Counter
-from contextlib import contextmanager
+from collections import Counter, defaultdict
+from contextlib import closing, contextmanager
+from math import isfinite
+from pathlib import Path
+from tempfile import mkdtemp
 from time import perf_counter
 
 from citygisoo import GeoPackageFeatureProcessor
@@ -25,12 +31,49 @@ from sabu_chassis.logging import configure_logging, get_logger
 try:
   from ..cities import SUPPORTED_CITIES, normalize_city_name
   from . import workflow_config
+  from .output_cleanup import _release_qgis_output_layers
 except ImportError:
   from quebec_gisoo.cities import SUPPORTED_CITIES, normalize_city_name
   import workflow_config
+  from output_cleanup import _release_qgis_output_layers
 
 
 logger = get_logger(__name__)
+
+_DUPLICATE_FIELDS = (
+  'function', 'nrcan_id', 'roll_provincial_id', 'usage_provincial_id',
+  'usage_function')
+
+_REFINEMENT_I_EXPRESSION = """
+  "nrcan_id" IS NULL
+  AND "function" <> '1000'
+  AND (
+    "function" LIKE '45%'
+    OR "function" LIKE '92%'
+    OR "function" LIKE '93%'
+    OR "function" = '9900'
+    OR (
+      "function" IN (
+        '7620', '4621', '1922', '4111', '4833', '7611',
+        '7639', '4712', '4632', '7631', '4623', '8191'
+      )
+      AND coalesce("main_floor_area", 0) <= 0
+      AND coalesce("floor_num", 0) <= 0
+      AND coalesce(to_int("year_of_construction"), 0) <= 0
+      AND coalesce("dwelling_num", 0) <= 0
+    )
+    OR "citygisoo_area" > 100000
+  )
+"""
+
+_REFINEMENT_II_EXPRESSION = """
+  "nrcan_id" IS NULL
+  AND "function" = '1000'
+  AND (
+    ("roll_area" > 0 AND "citygisoo_area" / "roll_area" > 2)
+    OR "citygisoo_area" > 15000
+  )
+"""
 
 
 def _log_layer_summary(layer):
@@ -205,7 +248,7 @@ def run_workflow(fsa, *, city_name):
       _ensure_source_id(usage, 'usage_id')
 
     with _workflow_step('remove excluded roll codes', normalized_fsa):
-      for roll_code in ('9100', '4561', '6242', '4829', '1701'):
+      for roll_code in ('9100', '4561', '6242', '4829', '1701', '1702'):
         roll.conditional_delete_record('uerl0105a', '=', roll_code)
       roll.data_count = roll.layer.featureCount()
       _log_layer_summary(roll)
@@ -1246,6 +1289,305 @@ def run_workflow(fsa, *, city_name):
     output_path,
     perf_counter() - workflow_t0)
   return output_path
+
+
+def _load_standardized_layer(config, geopackage_path):
+  source = ScrubLayer(config.qgis_path, str(geopackage_path), geopackage_path.stem)
+  missing_fields = source.find_missing_fields((
+    *_DUPLICATE_FIELDS, 'id', 'main_floor_area', 'floor_num',
+    'year_of_construction', 'dwelling_num', 'citygisoo_area', 'roll_area'))
+  if missing_fields:
+    raise ValueError(
+      f'Standardized layer {source.layer_name} is missing fields: {missing_fields}.')
+  return source
+
+
+def _stage_deduplicated_layer(config, source, staging_dir):
+  if source.data_count == 0:
+    return source, 0, set()
+
+  layer_name = source.layer_name
+  geopackage_path = Path(source.layer_path)
+  working_path = staging_dir / 'duplicate_keys.gpkg'
+  # Preserve the input geometries before calculating their exact WKB keys.
+  source_uri = f'{geopackage_path.as_uri()}?mode=ro'
+  with (
+      closing(sqlite3.connect(source_uri, uri=True)) as source_db,
+      closing(sqlite3.connect(working_path)) as working_db,
+  ):
+    source_db.backup(working_db)
+  working = ScrubLayer(config.qgis_path, str(working_path), working_path.stem)
+  if working.data_count != source.data_count:
+    raise RuntimeError(f'Incomplete copy of standardized layer {layer_name}.')
+
+  working.assign_field_expression(
+    target_field='duplicate_wkb',
+    expression="coalesce(to_base64(geom_to_wkb($geometry)), '')",
+    field_type=10)
+  key_fields = (*_DUPLICATE_FIELDS, 'duplicate_wkb')
+  group_ids = {}
+
+  def duplicate_group(feature):
+    key = tuple(feature[field] for field in key_fields)
+    return group_ids.setdefault(key, len(group_ids) + 1)
+
+  processor = GeoPackageFeatureProcessor()
+  processor.add_calculated_field(
+    working, FieldSpec('duplicate_group', field_type=4), duplicate_group)
+  groups_path = staging_dir / 'duplicate_groups.gpkg'
+  processor.aggregate_by_group(
+    source_layer=working,
+    group_field='duplicate_group',
+    aggregates=[
+      {'output_field': 'survivor_id', 'aggregate_function': 'minimum',
+       'input_field': 'id', 'field_type': 4},
+      {'output_field': 'group_size', 'aggregate_function': 'count',
+       'input_field': 'id', 'field_type': 4},
+    ],
+    output_path=str(groups_path),
+    layer_name=groups_path.stem)
+  groups_uri = f'{groups_path.as_uri()}?mode=ro'
+  with closing(sqlite3.connect(groups_uri, uri=True)) as groups_db:
+    group_sizes = dict(groups_db.execute(
+      'SELECT survivor_id, group_size FROM duplicate_groups'))
+  if None in group_sizes or sum(group_sizes.values()) != source.data_count:
+    raise RuntimeError(f'Invalid survivor IDs in standardized layer {layer_name}.')
+  duplicate_groups = sum(size > 1 for size in group_sizes.values())
+  survivor_ids = set(group_sizes)
+  if not duplicate_groups:
+    return source, 0, survivor_ids
+
+  groups = ScrubLayer(config.qgis_path, str(groups_path), groups_path.stem)
+  staged_geopackage = staging_dir / geopackage_path.name
+  processor.extract_by_membership(
+    source_layer=source,
+    lookup_layer=groups,
+    source_field='id',
+    lookup_field='survivor_id',
+    output_path=str(staged_geopackage),
+    layer_name=layer_name)
+  final_layer = ScrubLayer(config.qgis_path, str(staged_geopackage), layer_name)
+  if final_layer.data_count != len(group_sizes):
+    raise RuntimeError(
+      f'Unexpected survivor count in standardized layer {layer_name}.')
+  return final_layer, duplicate_groups, survivor_ids
+
+
+def _refine_footprints(config, source, survivor_ids, staging_dir, stage, expression):
+  if not survivor_ids:
+    return source, survivor_ids
+
+  matches_path = staging_dir / f'refinement_{stage.lower()}.gpkg'
+  # ScrubLayer normally includes the entire expression in its extraction log.
+  layer_logger = get_logger(ScrubLayer.__module__)
+
+  def omit_expression(record):
+    return expression not in record.getMessage()
+
+  layer_logger.addFilter(omit_expression)
+  try:
+    source.extract_by_expression(expression, str(matches_path))
+  finally:
+    layer_logger.removeFilter(omit_expression)
+
+  matches = ScrubLayer(config.qgis_path, str(matches_path), matches_path.stem)
+  if not matches.data_count:
+    return source, survivor_ids
+
+  processor = GeoPackageFeatureProcessor()
+  removed_ids = {row['id'] for row in processor.iter_attributes(matches, ['id'])}
+  if len(removed_ids) != matches.data_count or not removed_ids <= survivor_ids:
+    raise RuntimeError(f'Unexpected standardized IDs in Footprint Refinement {stage}.')
+
+  refined_dir = Path(mkdtemp(prefix='refined-', dir=staging_dir))
+  refined_path = refined_dir / Path(source.layer_path).name
+  processor.extract_by_membership(
+    source_layer=source,
+    lookup_layer=matches,
+    source_field='id',
+    lookup_field='id',
+    include_matches=False,
+    output_path=str(refined_path),
+    layer_name=source.layer_name)
+  refined = ScrubLayer(config.qgis_path, str(refined_path), source.layer_name)
+  remaining_ids = survivor_ids - removed_ids
+  if refined.data_count != len(remaining_ids):
+    raise RuntimeError(f'Unexpected survivor count in Footprint Refinement {stage}.')
+  return refined, remaining_ids
+
+
+def _refinement_iii_removals(processor, source):
+  """Evaluate all candidates against the same pre-removal layer."""
+  groups = defaultdict(list)
+  converted_areas = defaultdict(dict)
+  fields = ('id', 'nrcan_id', 'roll_provincial_id', 'citygisoo_area')
+  for row in processor.iter_attributes(source, fields):
+    nrcan_id = row['nrcan_id']
+    if nrcan_id is None:
+      continue
+    provincial_id = row['roll_provincial_id']
+    raw_area = row['citygisoo_area']
+    try:
+      area = float(raw_area)
+      if not isfinite(area) or area <= 0:
+        area = None
+    except (TypeError, ValueError, OverflowError):
+      area = None
+    groups[nrcan_id].append((row['id'], provincial_id, area))
+
+    # CityGISOO ranks numeric fields only. Preserve the script's conversion
+    # of numeric text if a layer stores areas as strings.
+    if (area is not None and provincial_id is not None
+        and type(raw_area) not in (int, float)):
+      by_nrcan = converted_areas[provincial_id]
+      by_nrcan[nrcan_id] = max(area, by_nrcan.get(nrcan_id, 0))
+
+  if not any(len(group) >= 2 for group in groups.values()):
+    return set()
+
+  # Even a group skipped below can supply a valid alternative elsewhere.
+  ranked = processor.rank_features_by_group(
+    source_layer=source,
+    group_field='roll_provincial_id',
+    ranking_field='citygisoo_area',
+    distinct_field='nrcan_id',
+    top_n=2)
+  for provincial_id, by_nrcan in converted_areas.items():
+    for nid in sorted(by_nrcan, key=by_nrcan.get, reverse=True)[:2]:
+      ranked.setdefault(provincial_id, []).append(
+        {'nrcan_id': nid, 'citygisoo_area': by_nrcan[nid]})
+
+  removed_ids = set()
+  for nrcan_id, group in groups.items():
+    if len(group) < 2 or any(area is None for _, _, area in group):
+      continue
+    # max keeps the first row in layer order when the largest areas tie.
+    _, dominant_pid, dominant_area = max(group, key=lambda item: item[2])
+    if dominant_pid is None:
+      continue
+    for feature_id, provincial_id, area in group:
+      if provincial_id is None or provincial_id == dominant_pid:
+        continue
+      if dominant_area < 2 * area:
+        continue
+      if any(other['nrcan_id'] != nrcan_id and other['citygisoo_area'] > area
+             for other in ranked.get(provincial_id, ())):
+        removed_ids.add(feature_id)
+  return removed_ids
+
+
+def _refine_footprints_iii(config, source, survivor_ids, staging_dir):
+  if not survivor_ids:
+    return source, survivor_ids
+
+  processor = GeoPackageFeatureProcessor()
+  removed_ids = _refinement_iii_removals(processor, source)
+  if not removed_ids:
+    return source, survivor_ids
+  if not removed_ids <= survivor_ids:
+    raise RuntimeError('Unexpected standardized IDs in Footprint Refinement III.')
+
+  remaining_ids = survivor_ids - removed_ids
+  refined_dir = Path(mkdtemp(prefix='refined-', dir=staging_dir))
+  refined_path = refined_dir / Path(source.layer_path).name
+  processor.extract_where(
+    source_layer=source,
+    predicate=lambda feature: feature['id'] in remaining_ids,
+    output_path=str(refined_path),
+    layer_name=source.layer_name)
+  refined = ScrubLayer(config.qgis_path, str(refined_path), source.layer_name)
+  if refined.data_count != len(remaining_ids):
+    raise RuntimeError('Unexpected survivor count in Footprint Refinement III.')
+  return refined, remaining_ids
+
+
+def _stage_standardized_geojson(config, final_layer, survivor_ids):
+  layer_name = final_layer.layer_name
+  # The GeoPackage writer already creates the spatial index on extraction.
+  staged_geojson = Path(final_layer.layer_path).with_suffix('.geojson')
+  final_layer.field_schema_manager.export_to_geojson(staged_geojson)
+  geojson_layer = ScrubLayer(config.qgis_path, str(staged_geojson), layer_name)
+  geojson_layer.field_schema_manager.promote_feature_id()
+  with staged_geojson.open(encoding='utf-8') as stream:
+    exported_ids = [feature['id'] for feature in json.load(stream)['features']]
+  if len(exported_ids) != len(survivor_ids) or set(exported_ids) != survivor_ids:
+    raise RuntimeError(
+      f'Unexpected GeoJSON survivor IDs for {layer_name}.')
+
+
+def _publish_standardized_outputs(geopackage_path, geojson_path, staging_dir):
+  # Keep the GeoJSON backup outside staging so a failed rollback preserves it.
+  backup = geojson_path.parent / f'{staging_dir.name}.geojson.bak'
+  shutil.copy2(geojson_path, backup)
+  try:
+    (staging_dir / geojson_path.name).replace(geojson_path)
+  except OSError:
+    backup.unlink()
+    raise
+  try:
+    (staging_dir / geopackage_path.name).replace(geopackage_path)
+  except OSError:
+    try:
+      backup.replace(geojson_path)
+    except OSError:
+      logger.exception('Could not restore standardized GeoJSON from %s.', backup)
+    raise
+  backup.unlink()
+
+
+def run_post_standardization(fsa, *, city_name, standardized_output_path):
+  """Deduplicate and refine standardized features before publishing both files."""
+  config = workflow_config.get_city_config(city_name)
+  geojson_path = Path(standardized_output_path).resolve()
+  geopackage_path = geojson_path.with_suffix('.gpkg')
+  work_dir = (Path(config.get_fsa_output_paths_dir(fsa)).resolve()
+              / workflow_config.STANDARDIZED_DEDUPLICATION_WORK)
+  work_dir.mkdir(parents=True, exist_ok=True)
+  # The output cleanup step removes this workspace after the QGIS worker exits.
+  staging_dir = Path(mkdtemp(prefix='deduplicate-', dir=work_dir))
+  try:
+    source = _load_standardized_layer(config, geopackage_path)
+    before = source.data_count
+    source, groups, survivor_ids = _stage_deduplicated_layer(
+      config, source, staging_dir)
+    after = source.data_count
+    refinement_stats = []
+    for stage, expression in (
+        ('I', _REFINEMENT_I_EXPRESSION),
+        ('II', _REFINEMENT_II_EXPRESSION)):
+      initial = source.data_count
+      refinement_t0 = perf_counter()
+      source, survivor_ids = _refine_footprints(
+        config, source, survivor_ids, staging_dir, stage, expression)
+      refinement_stats.append((
+        stage, initial, source.data_count, perf_counter() - refinement_t0))
+
+    initial = source.data_count
+    refinement_t0 = perf_counter()
+    source, survivor_ids = _refine_footprints_iii(
+      config, source, survivor_ids, staging_dir)
+    refinement_stats.append((
+      'III', initial, source.data_count, perf_counter() - refinement_t0))
+
+    changed = source.data_count < before
+    if changed:
+      _stage_standardized_geojson(config, source, survivor_ids)
+      publish_dir = Path(source.layer_path).parent
+  finally:
+    _release_qgis_output_layers(staging_dir)
+  if changed:
+    _release_qgis_output_layers(geojson_path.parent)
+    _publish_standardized_outputs(geopackage_path, geojson_path, publish_dir)
+
+  logger.info(
+    'Deduplicated standardized features. City=%s FSA=%s Before=%s '
+    'DuplicateGroups=%s FeaturesInDuplicateGroups=%s Removed=%s After=%s',
+    config.city_name, fsa, before, groups, before - after + groups,
+    before - after, after)
+  for stage, initial, remaining, elapsed in refinement_stats:
+    logger.info(
+      'Footprint Refinement %s. Before=%s Removed=%s After=%s Elapsed=%.3fs',
+      stage, initial, initial - remaining, remaining, elapsed)
 
 
 def _build_parser():
