@@ -21,7 +21,7 @@ except ImportError:
 
 _FSA_PATTERN = re.compile(r'^[A-Z][0-9][A-Z]$')
 _DEFAULT_DATA_ROOT = 'D:/GIS/quebec_gisoo/data'
-_DEFAULT_QGIS_PATH = 'C:/Program Files/QGIS 3.34.1/apps/qgis'
+_DEFAULT_QGIS_PATH = 'C:/QGIS_installer/OSGeo4W/apps/qgis-ltr'
 STANDARDIZED_DEDUPLICATION_WORK = 'standardized_deduplication_work'
 
 _INPUT_PATH_TEMPLATES = {
