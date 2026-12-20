@@ -35,6 +35,7 @@ dependencies = [
 ]
 
 [project.urls]
+"Author Website" = "https://demianadli.com/"
 Documentation = "https://quebecgisoo.readthedocs.io/"
 Repository = "https://github.com/demianAdli/quebec_gisoo"
 "NGCI Repository" = "https://ngci.encs.concordia.ca/gitea/a_adli/quebec_gisoo"

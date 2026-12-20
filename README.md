@@ -1,6 +1,6 @@
 # QuébecGISOO
 
-**Project Designer and Developer:** Alireza Adli  
+**Project Designer and Developer:** [Alireza Adli](https://demianadli.com/)  
 **Institution:** Next-Generation Cities Institute (NGCI), Concordia University
 
 ## Overview
@@ -120,4 +120,4 @@ See the [LICENSE](https://ngci.encs.concordia.ca/gitea/a_adli/quebec_gisoo/src/b
 
 **Alireza Adli**  
 Email: [alireza.adli4@gmail.com](mailto:alireza.adli4@gmail.com)  
-Website: [demianadli.com](https://demianadli.com)
+Website: [demianadli.com](https://demianadli.com/)
