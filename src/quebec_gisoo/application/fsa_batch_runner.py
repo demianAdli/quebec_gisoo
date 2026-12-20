@@ -13,7 +13,9 @@ import multiprocessing
 import os
 import re
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import ExitStack
 from dataclasses import dataclass
+from multiprocessing.util import Finalize
 from time import perf_counter
 from typing import Callable, Iterable
 
@@ -24,6 +26,7 @@ from .quebec_gisoo import (
     GisComponentContractError,
     GisComponentRunMode,
     GISCitiesApplicationService,
+    qgis_session,
 )
 
 
@@ -365,6 +368,13 @@ def _run_fsa_batch_sequential(
     return tuple(results)
 
 
+def _initialize_fsa_worker():
+    """Keep one QGIS session alive for all FSAs in this spawned process."""
+    resources = ExitStack()
+    resources.enter_context(qgis_session())
+    Finalize(None, resources.close, exitpriority=10)
+
+
 def _run_fsa_batch_parallel(
         component_name,
         fsas,
@@ -379,7 +389,8 @@ def _run_fsa_batch_parallel(
     spawn_context = multiprocessing.get_context('spawn')
     with ProcessPoolExecutor(
             max_workers=max_workers,
-            mp_context=spawn_context) as executor:
+            mp_context=spawn_context,
+            initializer=_initialize_fsa_worker) as executor:
         futures = {
             executor.submit(
                 run_one_fsa,
