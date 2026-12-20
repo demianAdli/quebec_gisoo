@@ -11,7 +11,7 @@ The workflow combines these footprints with municipal property assessment and la
 
 ## Documentation
 
-See the [QuébecGISOO documentation](https://quebecgisoo.readthedocs.io/) for installation, data preparation, configuration, and instructions for running the workflow.
+See the [project README](https://github.com/demianAdli/quebec_gisoo#requirements) for setup, input filenames, and a command-line example. The [QuébecGISOO documentation](https://quebecgisoo.readthedocs.io/) describes the project and its coverage.
 
 ## Contact
 

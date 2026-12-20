@@ -38,6 +38,7 @@ dependencies = [
 Documentation = "https://quebecgisoo.readthedocs.io/"
 Repository = "https://github.com/demianAdli/quebec_gisoo"
 "NGCI Repository" = "https://ngci.encs.concordia.ca/gitea/a_adli/quebec_gisoo"
+Changelog = "https://github.com/demianAdli/quebec_gisoo/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
