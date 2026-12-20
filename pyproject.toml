@@ -1,28 +1,43 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "quebec_gisoo"
+name = "quebecgisoo"
 version = "0.1.0"
-description = "Geospatial data-cleaning workflows for Québec building datasets."
+description = "Automated geospatial preprocessing and building-level dataset generation for Québec."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [
     { name = "Alireza Adli" }
+]
+keywords = [
+    "geospatial", "GIS", "Québec", "QGIS", "buildings",
+    "data cleaning", "urban modelling"
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: GIS"
 ]
 dependencies = [
     "citygisoo==0.3.2",
     "sabu-chassis>=0.1.1",
-    "flask==3.1.1",
-    "flask-smorest==0.46.1",
-    "marshmallow",
-    "geopandas",
-    "shapely>=2",
-    "pyproj",
-    "requests",
-    "pandas"
+    "flask>=3.1.1,<3.2",
+    "flask-smorest>=0.46.1,<0.47",
+    "marshmallow>=3.24.1,<5",
+    "werkzeug>=3.1,<4"
 ]
+
+[project.urls]
+Documentation = "https://quebecgisoo.readthedocs.io/"
+Repository = "https://github.com/demianAdli/quebec_gisoo"
+"NGCI Repository" = "https://ngci.encs.concordia.ca/gitea/a_adli/quebec_gisoo"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
@@ -30,3 +45,6 @@ package-dir = { "" = "src" }
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["quebec_gisoo*"]
+
+[tool.setuptools.package-data]
+"quebec_gisoo.quebec_nrcan_fsa_gisoo" = ["README.md"]
