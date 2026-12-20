@@ -26,14 +26,16 @@ from time import perf_counter
 from citygisoo import GeoPackageFeatureProcessor
 from citygisoo.geopackage_feature_processor import FieldSpec
 from citygisoo.scrub_layer_class import ScrubLayer
-from sabu_chassis.logging import configure_logging, get_logger
+from sabu_chassis.logging import get_logger
 
 try:
   from ..cities import SUPPORTED_CITIES, normalize_city_name
+  from ..logging_setup import configure_service_logging
   from . import workflow_config
   from .output_cleanup import _release_qgis_output_layers
 except ImportError:
   from quebec_gisoo.cities import SUPPORTED_CITIES, normalize_city_name
+  from quebec_gisoo.logging_setup import configure_service_logging
   import workflow_config
   from output_cleanup import _release_qgis_output_layers
 
@@ -1622,7 +1624,7 @@ def _build_parser():
 
 
 def main(argv=None):
-  configure_logging()
+  configure_service_logging('quebec_gisoo-workflow')
   parser = _build_parser()
   args = parser.parse_args(argv)
   try:

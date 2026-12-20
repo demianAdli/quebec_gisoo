@@ -16,13 +16,15 @@ import sys
 from time import perf_counter
 
 from citygisoo import BuildingContractAdapter
-from sabu_chassis.logging import configure_logging, get_logger
+from sabu_chassis.logging import get_logger
 
 try:
     from ..cities import SUPPORTED_CITIES, normalize_city_name
+    from ..logging_setup import configure_service_logging
     from . import workflow_config
 except ImportError:
     from quebec_gisoo.cities import SUPPORTED_CITIES, normalize_city_name
+    from quebec_gisoo.logging_setup import configure_service_logging
     import workflow_config
 
 
@@ -241,7 +243,7 @@ def _build_parser():
 
 
 def main(argv=None):
-    configure_logging()
+    configure_service_logging('quebec_gisoo-contract-adapter')
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:

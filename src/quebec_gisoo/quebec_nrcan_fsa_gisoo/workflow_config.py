@@ -15,16 +15,15 @@ from dataclasses import dataclass
 
 try:
   from ..cities import normalize_city_name
+  from ..qgis_config import get_qgis_prefix_path
 except ImportError:
   from quebec_gisoo.cities import normalize_city_name
+  from quebec_gisoo.qgis_config import get_qgis_prefix_path
 
 
 _FSA_PATTERN = re.compile(r'^[A-Z][0-9][A-Z]$')
 _DEFAULT_DATA_ROOT = os.path.join(
   os.path.expanduser('~'), 'quebec_gisoo', 'data')
-qgis_path=(
-  os.getenv('QUEBEC_GISOO_QGIS_PATH')
-  or os.getenv('QGIS_PREFIX_PATH'))
 STANDARDIZED_DEDUPLICATION_WORK = 'standardized_deduplication_work'
 
 _INPUT_PATH_TEMPLATES = {
@@ -110,7 +109,7 @@ def get_city_config(city_name):
     default_retained_output_keys=frozenset(
       key.replace('{city_name}', city_name)
       for key in _DEFAULT_RETAINED_OUTPUT_KEYS),
-    qgis_path=os.getenv('QUEBEC_GISOO_QGIS_PATH', _DEFAULT_QGIS_PATH))
+    qgis_path=get_qgis_prefix_path())
 
 
 # Preparing a bedding for output data layers paths

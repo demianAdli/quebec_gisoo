@@ -25,6 +25,7 @@ from time import perf_counter
 from sabu_chassis.logging import get_logger
 
 from ..cities import normalize_city_name
+from ..qgis_config import get_qgis_prefix_path
 
 
 logger = get_logger(__name__)
@@ -44,11 +45,7 @@ def _initialize_worker_qgis():
     if qgis_application is not None:
         return qgis_application
 
-    qgis_prefix_path = (
-        os.getenv('QUEBEC_GISOO_QGIS_PATH')
-        or os.getenv('QGIS_PREFIX_PATH'))
-    if qgis_prefix_path:
-        QgsApplication.setPrefixPath(qgis_prefix_path, True)
+    QgsApplication.setPrefixPath(get_qgis_prefix_path(), True)
     os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
     qgis_application = QgsApplication([], False)
     qgis_application.initQgis()
