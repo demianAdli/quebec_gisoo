@@ -56,7 +56,6 @@ rename_fields = {
     'ur_r_uerl0310a': 'construction_type',
     'ur_r_uerl0311a': 'dwelling_num',
     'ur_r_ad_addr_all': 'address',
-    'ur_r_ad_addr_count': 'address_count',
     'ur_ro_ueid_provinc': 'roll_provincial_id_2',
     'ur_ro_uerl0105a': 'function_2',
     'ur_ro_uerl0306a': 'floor_num_2',
@@ -68,7 +67,6 @@ rename_fields = {
     'ur_ro_uerl0310a': 'construction_type_2',
     'ur_ro_uerl0311a': 'dwelling_num_2',
     'ur_ro_ad_addr_all': 'address_2',
-    'ur_ro_ad_addr_count': 'address_count_2',
     'r_ueid_provinc': 'roll_provincial_id_3',
     'r_uerl0105a': 'function_3',
     'r_uerl0306a': 'floor_num_3',
@@ -80,7 +78,6 @@ rename_fields = {
     'r_uerl0310a': 'construction_type_3',
     'r_uerl0311a': 'dwelling_num_3',
     'r_ad_addr_all': 'address_3',
-    'r_ad_addr_count': 'address_count_3',
     'ur_g_id_provi': 'usage_provincial_id',
     'bldgarea': 'nrcan_building_area',
     'ur_g_sup_tota': 'usage_area',
@@ -102,7 +99,6 @@ field_fallbacks = {
         'construction_type',
         'dwelling_num',
         'address',
-        'address_count',
     )
 }
 field_fallbacks['function'] += ('usage_function',)
@@ -125,7 +121,6 @@ required_fields = [
     'construction_type',
     'dwelling_num',
     'address',
-    'address_count',
     'usage_provincial_id',
     'nrcan_building_area',
     'usage_area',

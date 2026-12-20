@@ -18,7 +18,7 @@ DEFAULT_LOG_FILE_NAME = 'logs/quebec_gisoo.log'
 
 
 def _service_root():
-    return Path(__file__).resolve().parents[2]
+    return Path.home() / '.quebec_gisoo'
 
 
 def configure_service_logging(service_name):
